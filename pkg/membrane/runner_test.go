@@ -349,9 +349,9 @@ func TestAgentRequiresStartupManifest(t *testing.T) {
 				if mode == "invalid-tar" {
 					_, err = f.WriteString("not an archive")
 				} else {
-					data := "/usr/local/share/membrane/startup-paths\n"
+					data := "/usr/local/share/membrane/startup-paths\n/usr/local/bin/entrypoint.sh\n"
 					if mode == "invalid-path" {
-						data += "/usr/local/bin/entrypoint.sh\n../outside\n"
+						data += "/usr/local/share/membrane/accounts\n../outside\n"
 					}
 					header := &tar.Header{Name: "startup-paths", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(data))}
 					if mode == "symlink" {

@@ -26,60 +26,35 @@ sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 cp /membrane-ca/ca.crt /usr/local/share/ca-certificates/membrane-ca.crt
 update-ca-certificates >/dev/null 2>&1
 
-# usermod -u recursively chowns the old home, including host bind mounts.
-# Adjust the account directly and chown only private objects, using the kernel's
-# actual mount table. This runs before dockerd or any user workload starts.
-/usr/bin/python3 -I -S - <<'PY'
-import grp, os, pwd, re
+# A Linux caller may need different IDs for bind mounts. Even changing only
+# the primary group can make usermod walk the home. Keep live mounts outside
+# its root and reuse an existing group when the requested GID is taken.
+if [[ $MEMBRANE_AGENT_ID && $MEMBRANE_AGENT_ID != 1000:1000 ]]; then
+    IFS=: read -r uid gid <<< "$MEMBRANE_AGENT_ID"
+    accounts=/usr/local/share/membrane/accounts
+    if ! getent group "$gid" >/dev/null; then
+        groupmod -R "$accounts" -g "$gid" agent
+    fi
+    usermod -R "$accounts" -u "$uid" -g "$gid" agent
+    cp "$accounts"/etc/{passwd,group} /etc/
 
-mounts = []
-with open('/proc/self/mountinfo') as stream:
-    for line in stream:
-        name = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4])
-        if name != '/':
-            mounts.append(name)
-
-def mounted(name):
-    return any(name == root or name.startswith(root + '/') for root in mounts)
-
-account = pwd.getpwnam('agent')
-workspace = os.stat('.')
-# A root-owned workspace must not turn the ordinary agent into root.
-uid = workspace.st_uid or account.pw_uid
-gid = workspace.st_gid or account.pw_gid
-# Like usermod/groupmod without --non-unique, retain the image identity when
-# the requested ID is occupied. In particular, an unmapped bind can report
-# nobody/nogroup (65534); duplicate UIDs make sudo identify agent as nobody.
-if any(user.pw_uid == uid and user.pw_name != 'agent' for user in pwd.getpwall()):
-    uid = account.pw_uid
-if any(group.gr_gid == gid and group.gr_name != 'agent' for group in grp.getgrall()):
-    gid = account.pw_gid
-for filename, fields in (('/etc/passwd', {2: uid, 3: gid}), ('/etc/group', {2: gid})):
-    if mounted(filename):
-        raise RuntimeError('Membrane startup requires a private ' + filename)
-    with open(filename) as stream:
-        lines = stream.readlines()
-    for i, line in enumerate(lines):
-        parts = line.rstrip('\n').split(':')
-        if parts[0] == 'agent':
-            for index, value in fields.items():
-                parts[index] = str(value)
-            lines[i] = ':'.join(parts) + '\n'
-    with open(filename, 'w') as stream:
-        stream.writelines(lines)
-
-home = '/home/agent'
-if (uid, gid) != (account.pw_uid, account.pw_gid) and not mounted(home):
-    os.chown(home, uid, gid, follow_symlinks=False)
-    for root, dirs, files in os.walk(home, followlinks=False):
-        for name in list(dirs) + files:
-            name = os.path.join(root, name)
-            if mounted(name):
-                if os.path.basename(name) in dirs:
-                    dirs.remove(os.path.basename(name))
-                continue
-            os.chown(name, uid, gid, follow_symlinks=False)
-PY
+    # Copy-in already assigned the template IDs. Only useradd's home and
+    # skeleton files remain. Skip binds at these fixed paths or their parents.
+    declare -A mounted
+    while read -r _ _ _ _ target _; do
+        mounted["$target"]=1
+    done </proc/self/mountinfo
+    if [[ ! ${mounted[/home]} && ! ${mounted[/home/agent]} ]]; then
+        private=(/home/agent)
+        for file in /home/agent/{.bashrc,.profile,.bash_logout}; do
+            if [[ ! ${mounted[$file]} && -e $file ]]; then
+                private+=("$file")
+            fi
+        done
+        chown -h "$uid:$gid" "${private[@]}"
+    fi
+fi
+unset MEMBRANE_AGENT_ID
 
 # Start Docker daemon if running in Sysbox
 if [ "$MEMBRANE_DIND" = "1" ] && command -v dockerd >/dev/null 2>&1; then

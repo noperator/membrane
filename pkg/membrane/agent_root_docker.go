@@ -77,7 +77,9 @@ func copyAgentRoot(ctx context.Context, staged, container string, uid, gid int) 
 		return nil, fmt.Errorf("read trusted startup path list; %s: %w", rebuild, err)
 	}
 	reserved := strings.Fields(string(data))
-	if !slices.Contains(reserved, startupPaths) || !slices.Contains(reserved, "/usr/local/bin/entrypoint.sh") {
+	// Older entrypoints assume the workspace owner's identity.
+	if !slices.Contains(reserved, startupPaths) || !slices.Contains(reserved, "/usr/local/bin/entrypoint.sh") ||
+		!slices.Contains(reserved, "/usr/local/share/membrane/accounts") {
 		return nil, fmt.Errorf("incomplete trusted startup path list; %s", rebuild)
 	}
 	for _, name := range reserved {

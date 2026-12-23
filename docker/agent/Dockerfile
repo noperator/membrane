@@ -88,7 +88,9 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 
 # User setup
 ARG USERNAME=agent
-RUN useradd -m -s /bin/bash ${USERNAME} && \
+# Keep the image defaults in sync with newSession's template ownership.
+RUN groupadd -g 1000 ${USERNAME} && \
+    useradd -u 1000 -g 1000 -m -s /bin/bash ${USERNAME} && \
     echo "${USERNAME}:${USERNAME}" | chpasswd && \
     usermod -aG docker ${USERNAME} && \
     printf '%s\n%s\n' \
@@ -103,7 +105,9 @@ ENV PATH="${GOPATH}/bin:${PATH}"
 COPY entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/entrypoint.sh
 COPY startup-paths.sh /tmp/membrane-startup-paths.sh
-RUN mkdir -p /usr/local/share/membrane && \
+# usermod --root sees only the account databases and an empty process list.
+RUN mkdir -p /usr/local/share/membrane/accounts/etc /usr/local/share/membrane/accounts/proc && \
+    cp /etc/passwd /etc/group /usr/local/share/membrane/accounts/etc/ && \
     sh /tmp/membrane-startup-paths.sh && rm /tmp/membrane-startup-paths.sh
 
 ENV SHELL=/bin/bash

@@ -2401,6 +2401,8 @@ def group_41(ctx):
     source = ctx.workdir / 'external template source'
     source.mkdir()
     (source / 'seed').write_text('first')
+    source.chmod(0o700)
+    (source / 'seed').chmod(0o600)
     (source / 'tool').write_text('#!/bin/sh\nprintf template-tool')
     (source / 'tool').chmod(0o750)
     (home / 'imported').symlink_to(source, target_is_directory=True)
@@ -2466,6 +2468,8 @@ from pathlib import Path
 name, revision, tools = sys.argv[1:]
 home = Path('/home/agent')
 assert os.getuid() != 0
+assert (home / 'imported').stat().st_mode & 0o777 == 0o700
+assert (home / 'imported/seed').stat().st_mode & 0o777 == 0o600
 assert (home / 'imported/seed').read_text() == revision
 assert not (home / 'imported').is_symlink()
 assert (home / 'empty').stat().st_mode & 0o777 == 0o750
@@ -2523,40 +2527,47 @@ Path(name + '-completed').touch()
             check(ctx, 'Built membrane-agent' not in session.output(), name + ': no forced image rebuild')
             sessions.append(session)
 
-        # An unmapped bind can report nobody's UID. Account adjustment must not
-        # create duplicate identities and break sudo. A private fixture workdir
-        # makes the occupied/free/root UID cases deterministic on either host.
+        # Adopting a free workspace UID grants owner-only writes. Exercise both
+        # private and shared directories without changing any real host owners.
         ca = next(m['Name'] for m in agent['Mounts'] if m['Destination'] == '/membrane-ca')
-        for uid in (65534, 23456, 0):
+        # GID 20 already belongs to dialout. Reuse it without duplicating the
+        # group or losing the caller's group access. A bound skel file must
+        # stay untouched even when both account IDs change.
+        for uid, gid in ((65534, 23457), (23456, 23457), (0, 20)):
             result = run(ctx, ['docker', 'run', '--rm', '--network=none',
                               '--mount', f'type=volume,src={ca},dst=/membrane-ca,readonly',
-                              '-e', 'MEMBRANE_GATEWAY=127.0.0.1', '--entrypoint=/bin/bash',
-                              'membrane-agent', '-ec', '''
-image_uid=$(id -u agent)
-mkdir /identity-workspace
-chown "$1:$1" /identity-workspace
+                              '--mount', f'type=bind,src={host_file},dst=/home/agent/.bashrc,readonly',
+                              '-e', 'MEMBRANE_GATEWAY=127.0.0.1', '-e', f'MEMBRANE_AGENT_ID=23457:{gid}',
+                              '--entrypoint=/bin/bash', 'membrane-agent', '-ec', '''
+mkdir /identity-workspace /shared
+chown "$1:$1" /identity-workspace /shared
+chmod 755 /identity-workspace
+chmod 777 /shared
 cd /identity-workspace
 shift
-exec /usr/local/bin/entrypoint.sh "$@" "$image_uid"
+exec /usr/local/bin/entrypoint.sh "$@"
 ''', 'identity-check', str(uid), 'python3', '-c', '''import grp, os, pwd, subprocess, sys
 from pathlib import Path
-requested, original = map(int, sys.argv[1:])
-expected = original if requested in (0, 65534) else requested
-assert os.getuid() == expected, (os.getuid(), expected)
-assert pwd.getpwuid(os.getuid()).pw_name == 'agent'
-assert grp.getgrgid(os.getgid()).gr_name == 'agent'
+gid = int(sys.argv[1])
+assert os.getuid() == 23457 and os.getgid() == gid
+assert [u.pw_name for u in pwd.getpwall() if u.pw_uid == os.getuid()] == ['agent']
+assert [g.gr_name for g in grp.getgrall() if g.gr_gid == gid] == ['dialout' if gid == 20 else 'agent']
+assert not os.access('.', os.W_OK)
+shared = Path('/shared/write')
+shared.touch()
+assert (shared.stat().st_uid, shared.stat().st_gid) == (os.getuid(), gid)
 assert Path.home() == Path('/home/agent')
 Path.home().joinpath('ordinary-write').write_text('private')
 assert subprocess.check_output(['sudo', '-n', 'id', '-u'], text=True).strip() == '0'
 print('identity-and-sudo-ok')
-''', str(uid)])
+''', str(gid)])
             check(ctx, 'identity-and-sudo-ok' in result.stdout,
                   f'workspace UID {uid}: unique agent identity, writable home and passwordless sudo')
         (source / 'seed').write_text('later')
         for name, session in zip(('a', 'b'), sessions):
             session.release(name + '-continue')
             session.wait()
-            check(ctx, (workspace / (name + '-completed')).exists(),
+            check(ctx, (workspace / (name + '-completed')).stat().st_uid == os.getuid(),
                   name + ': private changes isolated; workspace and shared writes live')
             cleaned(ctx, session)
     with Session(ctx, workspace, [*command, 'later', 'later', ' '.join(custom_tools)],
@@ -2582,7 +2593,7 @@ print('identity-and-sudo-ok')
     # Negative controls retain the actual executables used by CA setup, private
     # ownership adjustment, capability dropping, user switching and nested Docker.
     for name in ('bin/membrane-copy-sentinel', 'etc/passwd', 'usr/bin/cp',
-                 'usr/bin/python3', 'usr/sbin/capsh', 'usr/sbin/gosu', 'usr/bin/crun', 'etc/ld.so.preload'):
+                 'usr/sbin/usermod', 'usr/sbin/groupmod', 'usr/sbin/capsh', 'usr/sbin/gosu', 'usr/bin/crun', 'etc/ld.so.preload'):
         bad = template / name
         bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text('must not install')

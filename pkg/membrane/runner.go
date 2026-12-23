@@ -69,6 +69,8 @@ type sessionNames struct {
 	logsDir          string
 	runtimeDir       string
 
+	agentUID        int
+	agentGID        int
 	agentFileMounts []agentFileMount
 	directoryMounts []directoryMount
 	policyRoots     map[int]string
@@ -150,6 +152,16 @@ func newSession(membraneDir string) (sessionNames, error) {
 		internalNetwork:  "membrane-internal-" + id,
 		externalNetwork:  "membrane-external-" + id,
 		caVolume:         "membrane-ca-" + id,
+		agentUID:         1000,
+		agentGID:         1000,
+	}
+	// Colima maps the image defaults to the Mac user. Native binds need
+	// the caller's non-root IDs, regardless of who owns the workspace.
+	if runtime.GOOS == "linux" && os.Getuid() != 0 {
+		s.agentUID = os.Getuid()
+	}
+	if runtime.GOOS == "linux" && os.Getgid() != 0 {
+		s.agentGID = os.Getgid()
 	}
 	parent := filepath.Join(membraneDir, "sessions")
 	if err := os.MkdirAll(parent, 0700); err != nil {
@@ -540,6 +552,9 @@ files:
 		args = append(args, "-e", "MEMBRANE_TITLE="+title)
 	}
 
+	// Use the same caller identity for the private template and the workload.
+	args = append(args, "-e", fmt.Sprintf("MEMBRANE_AGENT_ID=%d:%d", s.agentUID, s.agentGID))
+
 	// Image name.
 	args = append(args, agentImageName)
 
@@ -619,10 +634,8 @@ func runAgent(ctx context.Context, s sessionNames, args []string) (retErr error)
 		if out, err := exec.CommandContext(setupCtx, "docker", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("create agent: %s: %w", out, err)
 		}
-		// The bundled agent starts as UID/GID 1000. Its entrypoint then adjusts
-		// only private home objects to the workspace's container-side identity.
 		var err error
-		archiveExclusions, err = copyAgentRoot(setupCtx, filepath.Join(s.runtimeDir, "agent-root"), s.agentContainer, 1000, 1000)
+		archiveExclusions, err = copyAgentRoot(setupCtx, filepath.Join(s.runtimeDir, "agent-root"), s.agentContainer, s.agentUID, s.agentGID)
 		if err != nil {
 			return fmt.Errorf("prepare agent filesystem: %w", err)
 		}

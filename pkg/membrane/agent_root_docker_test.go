@@ -64,7 +64,7 @@ func main() { if err := os.WriteFile("/executed", []byte("ran"), 0600); err != n
 			t.Fatal(err)
 		}
 	}
-	reserved := "/usr/local/share/membrane/startup-paths\n/usr/local/bin/entrypoint.sh\n/etc/passwd\n/etc/group\n/usr/lib/startup-runtime\n"
+	reserved := "/usr/local/share/membrane/startup-paths\n/usr/local/share/membrane/accounts\n/usr/local/bin/entrypoint.sh\n/etc/passwd\n/etc/group\n/usr/lib/startup-runtime\n"
 	if err := tw.WriteHeader(&tar.Header{Name: "usr/local/share/membrane/startup-paths", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(reserved))}); err != nil {
 		t.Fatal(err)
 	}

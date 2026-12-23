@@ -181,6 +181,10 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 	if len(instructions) != 0 {
 		codexDir := filepath.Join(stagedRoot, "home/agent/.codex")
+		// Otherwise Docker creates a root-owned parent for the instruction bind.
+		if err := os.MkdirAll(codexDir, 0755); err != nil {
+			return fmt.Errorf("prepare Codex directory: %w", err)
+		}
 		codexName, codexInstructions := "AGENTS.md", ""
 		for _, name := range []string{"AGENTS.override.md", "AGENTS.md"} {
 			data, err := os.ReadFile(filepath.Join(codexDir, name))
