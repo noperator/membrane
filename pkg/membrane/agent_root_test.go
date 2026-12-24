@@ -161,7 +161,7 @@ func TestPreparedAgentRootReadonlyCleanup(t *testing.T) {
 	if info, err := os.Stat(stage); err != nil || info.Mode().Perm() != 0555 {
 		t.Fatalf("readonly directory mode lost: %v (%v)", info, err)
 	}
-	if err := removePreparedAgentRoot(stage); err != nil {
+	if err := removePrivateTree(stage); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(stage); !os.IsNotExist(err) {
@@ -170,7 +170,7 @@ func TestPreparedAgentRootReadonlyCleanup(t *testing.T) {
 	if err := os.Symlink(source, stage); err != nil {
 		t.Fatal(err)
 	}
-	if err := removePreparedAgentRoot(stage); err != nil {
+	if err := removePrivateTree(stage); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(source); err != nil || info.Mode().Perm() != 0555 {
@@ -249,5 +249,71 @@ func TestAgentRootDefaults(t *testing.T) {
 				t.Fatalf("default is not an independent regular file: %v (%v)", info, err)
 			}
 		})
+	}
+}
+
+// A directory may be selected globally and a missing child locally. The child
+// must exist without a second bind, and a read-only seed must retain its mode.
+func TestPersistenceStaging(t *testing.T) {
+	s, err := newSession(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(s.runtimeDir, "agent-root")
+	source := filepath.Join(stage, "opt/data")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "seed"), []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(source, 0500); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(source)
+	root := agentFilesystem{mounts: []string{"/explicit/child", "/parent"}, stat: func(string) (*pathStat, error) { return nil, nil }}
+	plan, err := root.planPersistence(stage, []string{"/opt/data/empty", "/opt/data/dir/", "/opt//data/", "/opt/data/", "/opt/data-other", "/explicit/", "/parent/child"}, []agentFileMount{{"/generated", "/opt/data/guidance"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts, err := s.stagePersistence(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mounts) != 2 || mounts[0].destination != "/opt/data" || mounts[1].destination != "/opt/data-other" {
+		t.Fatalf("wrong binds: %v", mounts)
+	}
+	dst := mounts[0].source
+	t.Cleanup(func() {
+		if err := os.Chmod(dst, 0700); err != nil {
+			t.Error(err)
+		}
+	})
+	after, err := os.Stat(dst)
+	if err != nil || !os.SameFile(before, after) || after.Mode().Perm() != 0500 {
+		t.Fatalf("seed directory copied or modes changed: %v %v", after, err)
+	}
+	for name, mode := range map[string]os.FileMode{"seed": 0600, "empty": 0600, "guidance": 0600, "dir": os.ModeDir | 0700} {
+		if st, err := os.Stat(filepath.Join(dst, name)); err != nil || st.Mode() != mode {
+			t.Fatalf("%s: %v %v", name, st, err)
+		}
+	}
+}
+
+// Path cleaning, mixed file/directory requests and symlink ancestors must
+// never turn a selection into a write to a different host location.
+func TestPersistenceRejectsAliases(t *testing.T) {
+	stage := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(stage, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := agentFilesystem{stat: func(string) (*pathStat, error) { return nil, nil }}
+	for _, paths := range [][]string{{"/alias/x"}, {"/file/"}, {"/a", "//a/"}, {"/a/b/", "/a"}, {"/file", "/file/child"}} {
+		if _, err := root.planPersistence(stage, paths, nil); err == nil {
+			t.Errorf("accepted %v", paths)
+		}
 	}
 }

@@ -16,10 +16,8 @@ import shlex
 import shutil
 import signal
 import socket
-import sqlite3
 import subprocess
 import sys
-import tarfile
 import tempfile
 import termios
 import time
@@ -58,17 +56,6 @@ def command_details(args, expected, actual, stdout, stderr):
             f"stdout:\n{stdout}\nstderr:\n{stderr}")
 
 
-def start_process(args, *, detach=False, **kwargs):
-    if detach or sys.platform != "linux":
-        return subprocess.Popen(args, start_new_session=True, **kwargs)
-    # Keep the native host's controlling terminal and sudo timestamp, but give
-    # each command its own process group for timeout cleanup. A small exec
-    # wrapper supports Python 3.10 without preexec_fn in our threaded runner.
-    return subprocess.Popen([sys.executable, "-c",
-                             "import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])",
-                             *args], **kwargs)
-
-
 def run(ctx, args, *, cwd=None, env=None, input=None, timeout=120, expected=0):
     """Capture every command; expected=None leaves status checks to the caller."""
     cwd = cwd if cwd is not None else ctx.workdir
@@ -76,7 +63,7 @@ def run(ctx, args, *, cwd=None, env=None, input=None, timeout=120, expected=0):
     actual, stdout, stderr = "not started", "", ""
     problem = None
     try:
-        with start_process(args, detach=ctx is None, cwd=cwd, env=env, text=True,
+        with subprocess.Popen(args, start_new_session=True, cwd=cwd, env=env, text=True,
                            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
@@ -612,8 +599,8 @@ class Session:
             if self.use_terminal:
                 self.terminal = pty.openpty()
                 self.terminal_state = termios.tcgetattr(self.terminal[1])
-            self.process = start_process(
-                self.args, cwd=self.directory, env=self.env,
+            self.process = subprocess.Popen(
+                self.args, start_new_session=True, cwd=self.directory, env=self.env,
                 stdin=self.terminal[1] if self.terminal else subprocess.DEVNULL,
                 stdout=self.log, stderr=self.log)
         except OSError as error:
@@ -754,13 +741,23 @@ def check_handler(ctx, session, traced=True, policy=False):
           "handler control is scoped to its workload cgroup")
     check(ctx, "/policy-pins" not in mounts and "/sys/fs/bpf" not in mounts,
           "no bpffs or policy pin mount")
+    lsms = mounts.get("/active-lsms")
+    check(ctx, (lsms is not None) == policy and "/sys/kernel/security" not in mounts
+          and (not policy or (lsms["Source"] == "/sys/kernel/security/lsm" and not lsms["RW"])),
+          "only filesystem policy mounts the read-only active LSM list")
     if policy:
         roots = [m for path, m in mounts.items() if path.startswith("/policy-roots/")]
-        check(ctx, "/sys/kernel/security" not in mounts
-              and roots and all(not m["RW"] for m in roots)
+        check(ctx, roots and all(not m["RW"] for m in roots)
               and "/etc/membrane/policy.json" in mounts and not mounts["/etc/membrane/policy.json"]["RW"],
               "trusted enrollment mounts")
     return data
+
+
+def cgroup_names(session_id):
+    if sys.platform == "darwin":
+        return "membrane-" + session_id, "membrane" + session_id + ".slice"
+    name = f"membraneu{os.getuid()}s{session_id}"
+    return name, name + ".slice"
 
 
 def cleaned(ctx, session):
@@ -769,12 +766,14 @@ def cleaned(ctx, session):
                  ("network", "external"), ("volume", "ca"))
     check(ctx, all(run(ctx, ["docker", kind, "inspect", "membrane-" + name + "-" + session.id], expected=None).returncode != 0
               for kind, name in resources), session.directory.name + ": session Docker resources removed")
-    check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", path], expected=None).returncode == 0 for path in
-              ("/sys/fs/cgroup/membrane-" + session.id, "/sys/fs/cgroup/membrane" + session.id + ".slice")),
+    check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", "/sys/fs/cgroup/" + name], expected=None).returncode == 0
+              for name in cgroup_names(session.id)),
           session.directory.name + ": session parent removed")
-    prefix = [*host_prefix, "sudo", "-n"] if sys.platform == "darwin" or os.geteuid() != 0 else []
-    check(ctx, run(ctx, [*prefix, "test", "!", "-d", "/sys/fs/bpf/membrane/" + session.id], expected=None).returncode == 0,
-          session.directory.name + ": no policy pin directory created")
+    if sys.platform == "darwin" or os.access("/sys/fs/bpf", os.X_OK):
+        check(ctx, run(ctx, [*host_root(), "test", "!", "-d", "/sys/fs/bpf/membrane/" + session.id], expected=None).returncode == 0,
+              session.directory.name + ": no policy pin directory created")
+    else:
+        ctx.output.append(f"SKIP {session.directory.name}: policy pin directory check requires access to /sys/fs/bpf")
 
 
 def build_trace_workload(ctx):
@@ -803,8 +802,16 @@ if artifacts and args[0] == "create":
 if artifacts and args[0] == "rm" and args[-1].startswith("membrane-handler-"):
     logs = subprocess.run([{shutil.which("docker")!r}, "logs", args[-1]], capture_output=True, text=True)
     (Path(artifacts) / "failed-handler.log").write_text(logs.stdout + logs.stderr)
-if args[0] == "run" and "membrane-handler" in args and os.getenv("FAIL_BPF"):
-    args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
+if args[0] == "run" and "membrane-handler" in args:
+    if os.getenv("FAIL_BPF"):
+        args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
+    if os.getenv("TEST_LSM_FILE"):
+        args = [a.replace("src=/sys/kernel/security/lsm,", "src=" + os.environ["TEST_LSM_FILE"] + ",") for a in args]
+# Observe the subtree before the handler's own shutdown can drain it.
+if args[0] == "stop" and args[-1].startswith("membrane-handler-") and os.getenv("CHECK_START"):
+    if subprocess.run([{shutil.which("docker")!r}, "exec", args[-1], "sh", "-ec",
+                       "test -f /tmp/tracer-ready && grep -qx 'populated 0' /workload-cgroup/cgroup.events"]).returncode == 0:
+        (Path(os.environ["CHECK_START"]) / "drained").touch()
 if args[0] == "start" and os.getenv("CHECK_START"):
     gate = Path(os.environ["CHECK_START"])
     (gate / "before-start").touch()
@@ -828,6 +835,7 @@ def trace_session(ctx, token, port, *, traced=True, dind=False, env=None, termin
         options.append("--no-trace")
     command = ["./trace-workload", token, str(port), "tty" if terminal else "hold"]
     if dind:
+        (directory / ".membrane.yaml").write_text("readonly: [trace-workload]\n")
         command.append("dind")
     return Session(ctx, directory, command, options=options, env=env, terminal=terminal)
 
@@ -841,7 +849,7 @@ def group_25(ctx):
         a = sessions.enter_context(trace_session(
             ctx, "trace-a", 45101, dind=True, env=dict(env, CHECK_START=str(base / "trace-a"))))
         a.wait_for("before-start")
-        agent, handler = inspect(ctx, "membrane-agent-" + a.id), check_handler(ctx, a)
+        agent, handler = inspect(ctx, "membrane-agent-" + a.id), check_handler(ctx, a, policy=True)
         parent = agent["HostConfig"]["CgroupParent"]
         cgroup = "/sys/fs/cgroup/" + parent.lstrip("/")
         check(ctx, agent["State"]["Status"] == "created" and agent["State"]["Pid"] == 0
@@ -857,6 +865,7 @@ def group_25(ctx):
               "workload runs beneath pre-created parent")
         b = sessions.enter_context(trace_session(ctx, "trace-b", 45102))
         b.wait_for("trace-b.first")
+        check_handler(ctx, b)
         run(ctx, ["docker", "run", "--rm", "--network=none", "-v", str(base / "trace-workload") + ":/probe:ro",
                "--entrypoint=/probe", "membrane-agent", "trace-other", "45301"])
         a.release()
@@ -873,6 +882,8 @@ def group_25(ctx):
         check(ctx, "trace-b" not in json.dumps(events_a) and "trace-a" not in json.dumps(events_b)
               and "trace-other" not in json.dumps(events_a + events_b), "concurrent sessions and unrelated container isolated")
         check(ctx, "DIND trace-a ok" in output_a, "inner Docker workload completed")
+        check(ctx, "held running=true" in output_a and (a.directory / "drained").exists(),
+              "live nested Docker descendant drained before stopping the enforcement handler")
         check_events(ctx, events_a, "inner-trace-a", 45201, output_a, executable="/probe")
         cleaned(ctx, a)
         cleaned(ctx, b)
@@ -1027,10 +1038,9 @@ def update_snapshot_workspace(ctx, session, changes):
     script = f"""import os
 from pathlib import Path
 directory = Path({str(session.directory)!r})
-session_id = {session.id!r}
 cgroup = next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines()
               if line.startswith('0::'))
-parents = {{'membrane-' + session_id, 'membrane' + session_id + '.slice'}}
+parents = set({cgroup_names(session.id)!r})
 if parents.intersection(Path(cgroup).parts):
     raise RuntimeError('host mutator is inside session cgroup: ' + cgroup)
 print('PASS trusted Docker-host mutator outside session cgroup: ' + cgroup, flush=True)
@@ -1046,7 +1056,7 @@ def group_30(ctx):
     run(ctx, ["go", "build", "-buildvcs=false", "-o", str(ctx.workdir / "policy-dind"),
               str(REPO_ROOT / "scripts/testdata/policy-dind.go")],
         env=dict(ctx.environment, CGO_ENABLED="0", GOOS="linux", GOARCH=arch))
-    for name in ("a", "b", "failed", "snapshot", "late"):
+    for name in ("a", "b", "snapshot", "late"):
         directory = ctx.workdir / name
         directory.mkdir()
         copy_policy_workload(directory)
@@ -1104,17 +1114,30 @@ for name, readable in [('protected', False), ('readonly', True)]:
         a.release(); a.wait(); cleaned(ctx, a)
 
     env = trace_docker_env(ctx)
-    failed_dir = ctx.workdir / "failed"
-    (failed_dir / "protected").write_text("secret\n")
-    (failed_dir / ".membrane.yaml").write_text("sealed: [protected]\n")
-    with Session(ctx, failed_dir, ["touch", "first-instruction"], options=["--no-trace"], env=dict(env, FAIL_BPF="1", BPF_FAILURE_ARTIFACTS=str(failed_dir))) as failed:
-        output = failed.wait(expected=None)
-        check(ctx, failed.process.returncode != 0 and "load filesystem policy BPF" in output, "LSM setup failure aborts clearly")
-        check(ctx, not (failed_dir / "first-instruction").exists(), "failed policy never starts workload")
-        check(ctx, not (failed_dir / "agent-created").exists()
-              and "Handler ready." not in (failed_dir / "failed-handler.log").read_text(),
-              "failed policy neither signals ready nor creates agent")
-        cleaned(ctx, failed)
+    # A successful BPF load alone cannot prove the LSM is active. Exercise the
+    # real handler without changing the host's boot settings or securityfs.
+    inactive = ctx.workdir / "lsms"
+    inactive.write_text("capability,apparmor,bpf_test")
+    (ctx.workdir / "empty-dir").mkdir()
+    for name, fault, message in (
+        ("load", dict(FAIL_BPF="1"), "load filesystem policy BPF"),
+        ("inactive", dict(TEST_LSM_FILE=str(inactive)), "requires active BPF LSM"),
+        ("unreadable", dict(TEST_LSM_FILE=str(ctx.workdir / "empty-dir")), "cannot read /sys/kernel/security/lsm"),
+        ("missing", dict(TEST_LSM_FILE=str(ctx.workdir / "missing-lsms")), "missing-lsms"),
+    ):
+        failed_dir = ctx.workdir / name
+        failed_dir.mkdir()
+        (failed_dir / "protected").write_text("secret\n")
+        (failed_dir / ".membrane.yaml").write_text("sealed: [protected]\n")
+        failure_env = dict(env, BPF_FAILURE_ARTIFACTS=str(failed_dir), **fault)
+        with Session(ctx, failed_dir, ["touch", "first-instruction"], options=["--no-trace"], env=failure_env) as failed:
+            output = failed.wait(expected=None)
+            check(ctx, failed.process.returncode != 0 and message in output, name + ": LSM setup failure aborts clearly")
+            check(ctx, not (failed_dir / "first-instruction").exists(), "failed policy never starts workload")
+            check(ctx, not (failed_dir / "agent-created").exists()
+                  and "Handler ready." not in (failed_dir / "failed-handler.log").read_text(),
+                  "failed policy neither signals ready nor creates agent")
+            cleaned(ctx, failed)
 
     directory = ctx.workdir / "snapshot"
     for name in ("late", "moved", "tree"):
@@ -1162,7 +1185,7 @@ def workload_cgroup(ctx, session):
 def host_root():
     if sys.platform == "darwin":
         return ["colima", "ssh", "--profile", "membrane", "--", "sudo", "-n"]
-    return ["sudo", "-n"] if os.geteuid() != 0 else []
+    return []
 
 
 def lifecycle_session(ctx, token, *, policy=False, env=None):
@@ -1231,8 +1254,11 @@ assert os.access('/workload-cgroup/cgroup.kill', os.W_OK)
 assert Path('/workload-cgroup/cgroup.events').read_text().splitlines().count('populated 1') == 1
 """, survivor_cgroup])
                 check(ctx, True, component + ": handler cannot access concurrent session cgroup")
-                run(ctx, [*host_root(), "test", "!", "-e", "/sys/fs/bpf/membrane/" + session.id])
-                check(ctx, True, component + ": active policy needs no pin directory")
+                if sys.platform == "darwin" or os.access("/sys/fs/bpf", os.X_OK):
+                    run(ctx, [*host_root(), "test", "!", "-e", "/sys/fs/bpf/membrane/" + session.id])
+                    check(ctx, True, component + ": active policy needs no pin directory")
+                else:
+                    ctx.output.append(f"SKIP {component}: active policy pin directory check requires access to /sys/fs/bpf")
                 os.kill(session.process.pid, signal.SIGSTOP)
                 try:
                     # Process namespace PIDs, read from the actual direct children.
@@ -2212,7 +2238,7 @@ print('trust-probe-ok', flush=True)
     result = membrane(ctx, probe('expanded'), cwd=workspace, options=options)
     check(ctx, 'workspace config' not in result.stderr, '39 unchanged version loads without TTY, including with no-global-config')
 
-    # Observe merged rules and unchanged scalar behavior in a live session.
+    # A trusted workspace can override DNS, but only global config sets ssl_insecure.
     with Session(ctx, workspace, ['bash', '-c', 'touch ready; while [ ! -f continue ]; do sleep .1; done'],
                  options=['--no-trace', '--no-global-config=false', *options]) as session:
         session.wait_for('ready')
@@ -2221,9 +2247,9 @@ print('trust-probe-ok', flush=True)
                                      'cat', '/etc/membrane/network-rules.json']).stdout)
         check(ctx, [r['cidr'] for r in rules['allow']] == ['192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24']
               and [r['cidr'] for r in rules['deny']] == ['192.0.2.128/25', '198.51.100.128/25']
-              and 'MEMBRANE_DNS_RESOLVER=9.9.9.9' in handler['Config']['Env']
+              and 'MEMBRANE_DNS_RESOLVER=8.8.8.8' in handler['Config']['Env']
               and 'MEMBRANE_SSL_INSECURE=true' in handler['Config']['Env'],
-              '39 trusted list merging and global scalar behavior preserved')
+              '39 merged rules, trusted workspace DNS and global ssl_insecure')
         session.release()
         session.wait()
 
@@ -2401,6 +2427,8 @@ def group_41(ctx):
     source = ctx.workdir / 'external template source'
     source.mkdir()
     (source / 'seed').write_text('first')
+    source.chmod(0o700)
+    (source / 'seed').chmod(0o600)
     (source / 'tool').write_text('#!/bin/sh\nprintf template-tool')
     (source / 'tool').chmod(0o750)
     (home / 'imported').symlink_to(source, target_is_directory=True)
@@ -2466,6 +2494,8 @@ from pathlib import Path
 name, revision, tools = sys.argv[1:]
 home = Path('/home/agent')
 assert os.getuid() != 0
+assert (home / 'imported').stat().st_mode & 0o777 == 0o700
+assert (home / 'imported/seed').stat().st_mode & 0o777 == 0o600
 assert (home / 'imported/seed').read_text() == revision
 assert not (home / 'imported').is_symlink()
 assert (home / 'empty').stat().st_mode & 0o777 == 0o750
@@ -2523,40 +2553,47 @@ Path(name + '-completed').touch()
             check(ctx, 'Built membrane-agent' not in session.output(), name + ': no forced image rebuild')
             sessions.append(session)
 
-        # An unmapped bind can report nobody's UID. Account adjustment must not
-        # create duplicate identities and break sudo. A private fixture workdir
-        # makes the occupied/free/root UID cases deterministic on either host.
+        # Adopting a free workspace UID grants owner-only writes. Exercise both
+        # private and shared directories without changing any real host owners.
         ca = next(m['Name'] for m in agent['Mounts'] if m['Destination'] == '/membrane-ca')
-        for uid in (65534, 23456, 0):
+        # GID 20 already belongs to dialout. Reuse it without duplicating the
+        # group or losing the caller's group access. A bound skel file must
+        # stay untouched even when both account IDs change.
+        for uid, gid in ((65534, 23457), (23456, 23457), (0, 20)):
             result = run(ctx, ['docker', 'run', '--rm', '--network=none',
                               '--mount', f'type=volume,src={ca},dst=/membrane-ca,readonly',
-                              '-e', 'MEMBRANE_GATEWAY=127.0.0.1', '--entrypoint=/bin/bash',
-                              'membrane-agent', '-ec', '''
-image_uid=$(id -u agent)
-mkdir /identity-workspace
-chown "$1:$1" /identity-workspace
+                              '--mount', f'type=bind,src={host_file},dst=/home/agent/.bashrc,readonly',
+                              '-e', 'MEMBRANE_GATEWAY=127.0.0.1', '-e', f'MEMBRANE_AGENT_ID=23457:{gid}',
+                              '--entrypoint=/bin/bash', 'membrane-agent', '-ec', '''
+mkdir /identity-workspace /shared
+chown "$1:$1" /identity-workspace /shared
+chmod 755 /identity-workspace
+chmod 777 /shared
 cd /identity-workspace
 shift
-exec /usr/local/bin/entrypoint.sh "$@" "$image_uid"
+exec /usr/local/bin/entrypoint.sh "$@"
 ''', 'identity-check', str(uid), 'python3', '-c', '''import grp, os, pwd, subprocess, sys
 from pathlib import Path
-requested, original = map(int, sys.argv[1:])
-expected = original if requested in (0, 65534) else requested
-assert os.getuid() == expected, (os.getuid(), expected)
-assert pwd.getpwuid(os.getuid()).pw_name == 'agent'
-assert grp.getgrgid(os.getgid()).gr_name == 'agent'
+gid = int(sys.argv[1])
+assert os.getuid() == 23457 and os.getgid() == gid
+assert [u.pw_name for u in pwd.getpwall() if u.pw_uid == os.getuid()] == ['agent']
+assert [g.gr_name for g in grp.getgrall() if g.gr_gid == gid] == ['dialout' if gid == 20 else 'agent']
+assert not os.access('.', os.W_OK)
+shared = Path('/shared/write')
+shared.touch()
+assert (shared.stat().st_uid, shared.stat().st_gid) == (os.getuid(), gid)
 assert Path.home() == Path('/home/agent')
 Path.home().joinpath('ordinary-write').write_text('private')
 assert subprocess.check_output(['sudo', '-n', 'id', '-u'], text=True).strip() == '0'
 print('identity-and-sudo-ok')
-''', str(uid)])
+''', str(gid)])
             check(ctx, 'identity-and-sudo-ok' in result.stdout,
                   f'workspace UID {uid}: unique agent identity, writable home and passwordless sudo')
         (source / 'seed').write_text('later')
         for name, session in zip(('a', 'b'), sessions):
             session.release(name + '-continue')
             session.wait()
-            check(ctx, (workspace / (name + '-completed')).exists(),
+            check(ctx, (workspace / (name + '-completed')).stat().st_uid == os.getuid(),
                   name + ': private changes isolated; workspace and shared writes live')
             cleaned(ctx, session)
     with Session(ctx, workspace, [*command, 'later', 'later', ' '.join(custom_tools)],
@@ -2582,7 +2619,7 @@ print('identity-and-sudo-ok')
     # Negative controls retain the actual executables used by CA setup, private
     # ownership adjustment, capability dropping, user switching and nested Docker.
     for name in ('bin/membrane-copy-sentinel', 'etc/passwd', 'usr/bin/cp',
-                 'usr/bin/python3', 'usr/sbin/capsh', 'usr/sbin/gosu', 'usr/bin/crun', 'etc/ld.so.preload'):
+                 'usr/sbin/usermod', 'usr/sbin/groupmod', 'usr/sbin/capsh', 'usr/sbin/gosu', 'usr/bin/crun', 'etc/ld.so.preload'):
         bad = template / name
         bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text('must not install')
@@ -2617,431 +2654,126 @@ print('identity-and-sudo-ok')
     check(ctx, not list((state / 'sessions').glob('*/runtime')), 'all private preparation state cleaned up')
 
 
-# Export must be checked on Sysbox itself: ordinary Docker's volume behavior is
-# insufficient evidence for sealed host data or nested Docker descendants. The
-# shim scans the raw stream before Membrane filters it, without saving a root tar.
 def group_42(ctx):
-    build_trace_workload(ctx)
+    # Observe writes before exit, then interrupt one of two live sessions.
+    # A shutdown export or shared state would fail at least one observation.
     state = Path(ctx.environment['HOME']) / '.membrane'
-    marker = 'HOST-ONLY-ARCHIVE-MARKER-' + os.urandom(16).hex()
-    shared, nested = ctx.workdir / 'shared', ctx.workdir / 'nested'
-    shared.mkdir()
-    nested.mkdir()
-    (shared / 'child').mkdir()
-    (shared / 'host-marker').write_text(marker)
-    (nested / 'nested-marker').write_text(marker)
-    hostfile = ctx.workdir / 'host-file'
-    hostfile.write_text(marker)
-    template = state / 'agent-root/home/agent'
-    (template / 'project').mkdir(parents=True)
-    (template / 'project/hidden-template').write_text('must not retain masked template')
-    wrapper = ctx.workdir / 'archive-bin'
+    template = state / 'agent-root'
+    codex = template / 'home/agent/.codex'
+    codex.mkdir(parents=True, mode=0o700)
+    (codex / 'AGENTS.md').write_text('local')
+    seed = codex / 'seed'
+    seed.write_text('seed')
+    seed.chmod(0o600)
+    (template / 'opt').mkdir()
+    (template / 'opt/report').write_text('initial')
+    (template / 'opt/report').chmod(0o600)
+    (template / 'home/agent/ephemeral').write_text('reset')
+    explicit = ctx.workdir / 'explicit'
+    explicit.mkdir()
+    (explicit / 'marker').write_text('host')
+    wrapper = ctx.workdir / 'bin'
     wrapper.mkdir()
-    shim = wrapper / 'docker'
-    shim.write_text(f'''#!{sys.executable}
-import json, os, subprocess, sys, time
-from pathlib import Path
-args = sys.argv[1:]
-if args[0] != 'export' or not os.getenv('ARCHIVE_GATE'):
-    os.execv({shutil.which('docker')!r}, ['docker'] + args)
-gate = Path(os.environ['ARCHIVE_GATE'])
-(gate / 'before-export').touch()
-deadline = time.monotonic() + 90
-while not (gate / 'export').exists():
-    if time.monotonic() > deadline:
-        sys.exit('test export gate timed out')
-    time.sleep(.02)
-started = time.monotonic()
-producer = subprocess.Popen([{shutil.which('docker')!r}, *args], stdout=subprocess.PIPE)
-needle = os.environ['ARCHIVE_HOST_MARKER'].encode()
-total, tail, leaked = 0, b'', False
-try:
-    while True:
-        chunk = producer.stdout.read(65536)
-        if not chunk: break
-        total += len(chunk)
-        leaked = leaked or needle in tail + chunk
-        tail = chunk[-len(needle):]
-        sys.stdout.buffer.write(chunk)
-    sys.stdout.buffer.flush()
-    code = producer.wait()
-finally:
-    if producer.poll() is None:
-        producer.kill()
-        producer.wait()
-with (gate / 'export-metrics.jsonl').open('a') as log:
-    log.write(json.dumps(dict(bytes=total, seconds=time.monotonic()-started, leaked=leaked)) + '\\n')
-sys.exit(code or int(leaked))
-''')
-    shim.chmod(0o755)
-    selections = ['/home/agent/tool dir', '/home/agent/tool dir/literal [*] file',
-                  '/opt/archive-file', '/missing', '/home/agent/private-link/literal [*] file',
-                  '/home/agent/project/host-marker']
-    cases = [('default', 'normal', None), ('narrow', 'docker-stop', selections),
-             ('cancel', 'signal', ['/home/agent/tool dir']),
-             ('disabled', 'normal', []), ('missing', 'normal', ['/missing'])]
-    for label, stop, paths in cases:
-        directory = ctx.workdir / label
-        directory.mkdir()
-        (directory / 'sealed-marker').write_text(marker)
-        shutil.copy2(REPO_ROOT / 'scripts/testdata/archive-workload.py', directory)
-        shutil.copy2(ctx.workdir / 'trace-workload', directory)
-        cfg = {'sealed': ['sealed-marker'], 'args': [
-            '--mount', f'type=bind,src={shared},dst=/home/agent/project',
-            '--mount', f'type=bind,src={nested},dst=/home/agent/project/child,readonly',
-            # .bashrc has underlying image contents: both it and host bytes must
-            # be absent, even though raw Docker export can include the former.
-            '--mount', f'type=bind,src={hostfile},dst=/home/agent/.bashrc,readonly']}
-        if paths is not None:
-            cfg['archive_paths'] = paths
-        (directory / '.membrane.yaml').write_text(json.dumps(cfg))
-        env = dict(ctx.environment, PATH=str(wrapper) + os.pathsep + ctx.environment['PATH'],
-                   ARCHIVE_GATE=str(directory), ARCHIVE_HOST_MARKER=marker)
-        command = ['python3', 'archive-workload.py', 'full' if label == 'default' else 'basic',
-                   '37' if label == 'default' else '0']
-        if label in ('disabled', 'missing'):
-            command = ['sh', '-c', 'touch ready; while [ ! -e continue ]; do sleep .05; done']
-        with Session(ctx, directory, command, options=['--no-trace'], env=env) as session:
-            session.wait_for('ready')
-            agent = 'membrane-agent-' + session.id
-            cgroup = workload_cgroup(ctx, session)
-            if label not in ('disabled', 'missing'):
-                # Show both descendant writers are live before any stop signal.
-                size = run(ctx, ['docker', 'exec', agent, 'stat', '-c', '%s', '/home/agent/tool dir/live.sqlite-wal']).stdout
-                check(ctx, int(size) > 0, label + ': SQLite descendant has live WAL state')
-            if label == 'default':
-                check(ctx, run(ctx, ['docker', 'exec', agent, 'docker', 'inspect', '-f',
-                                    '{{.State.Running}}', 'archive-writer']).stdout.strip() == 'true',
-                      'DinD descendant is running before shutdown')
-            if stop == 'normal':
-                session.release()
-            elif stop == 'docker-stop':
-                run(ctx, ['docker', 'stop', '-t', '2', agent])
-            else:
-                session.process.send_signal(signal.SIGTERM)
-            if paths != []:
-                session.wait_for('before-export', timeout=120)
-                source = inspect(ctx, agent)
-                handler = inspect(ctx, 'membrane-handler-' + session.id)
-                check(ctx, source['State']['Status'] == 'exited' and not source['HostConfig']['AutoRemove'],
-                      label + ': stopped source retained until export')
-                events = run(ctx, [*host_root(), 'cat', cgroup + '/cgroup.events']).stdout
-                check(ctx, 'populated 0' in events and handler['State']['Running'],
-                      label + ': descendants drained while handler remains active')
-                processes = run(ctx, ['docker', 'top', 'membrane-handler-' + session.id, '-eo', 'pid,comm']).stdout.splitlines()[1:]
-                commands = {line.split(maxsplit=1)[1].strip() for line in processes}
-                check(ctx, 'tracer' in commands, label + ': filesystem enforcement retained through collection')
-                session.release('export')
-            output = session.wait(expected=37 if label == 'default' else (0 if stop == 'normal' else None), timeout=300)
-            if stop != 'normal':
-                check(ctx, session.process.returncode != 0, label + ': controlled stop remains nonzero')
-            cleaned(ctx, session)
-            archive_path = state / 'sessions' / session.id / 'artifacts.tar.gz'
-            check(ctx, not archive_path.with_suffix('.gz.partial').exists(), label + ': no partial after completion')
-            if paths == []:
-                check(ctx, not archive_path.exists() and not (directory / 'before-export').exists(),
-                      'disabled collection performs no export and creates no archive')
-                continue
-            metrics = [json.loads(line) for line in (directory / 'export-metrics.jsonl').read_text().splitlines()]
-            check(ctx, all(not item['leaked'] for item in metrics),
-                  label + ': raw backend export excludes host, sealed, nested and alias contents')
-            ctx.output.append(f'MEASURE {label}: export {sum(m["bytes"] for m in metrics)} bytes in '
-                              f'{sum(m["seconds"] for m in metrics):.3f}s; archive {archive_path.stat().st_size} bytes')
-            check(ctx, archive_path.stat().st_mode & 0o777 == 0o600, label + ': private archive permissions')
-            members, data = {}, {}
-            verification = directory / 'database-check'
-            verification.mkdir()
-            with gzip.open(archive_path, 'rb') as compressed:
-                with tarfile.open(fileobj=compressed, mode='r|') as archive:
-                    for member in archive:
-                        name = member.name.rstrip('/')
-                        assert not name.startswith('/') and '..' not in name.split('/') and name not in members, name
-                        members[name] = member
-                        assert not any(name == mount or name.startswith(mount + '/') for mount in
-                                       ('home/agent/project', 'home/agent/.bashrc')), name
-                        assert not name.startswith('home/agent/workload-alias/'), name
-                        if member.isfile():
-                            content = archive.extractfile(member).read()
-                            assert marker.encode() not in content, name
-                            if (name.startswith('home/agent/tool dir/') or name == 'opt/archive-file'
-                                    or name == 'home/agent/codex-report.json' or '/archived_sessions/' in name):
-                                data[name] = content
-                            # Only SQLite files from this disposable fixture are
-                            # copied for integrity checks; never extract links.
-                            if re.search(r'\.sqlite(?:-wal|-shm)?$', name):
-                                target = verification / name
-                                target.parent.mkdir(parents=True, exist_ok=True)
-                                target.write_bytes(content)
-                while compressed.read(65536):
-                    pass  # Read through gzip's CRC/trailer as well as tar EOF.
-            if label == 'missing':
-                check(ctx, not members and 'archive missing "/missing"' in output,
-                      'missing selection produces a valid empty archive and diagnostic')
-                continue
-            check(ctx, data['home/agent/tool dir/literal [*] file'] == b'private selected bytes'
-                  and members['home/agent/tool dir/literal [*] file'].mode == 0o750,
-                  label + ': literal names, selected contents and modes preserved')
-            check(ctx, not any(m.isfifo() or m.isdev() for m in members.values())
-                  and 'archive skipped special file' in output, label + ': special files skipped and reported')
-            databases = list(verification.rglob('*.sqlite'))
-            check(ctx, bool(databases), label + ': SQLite database and WAL retained')
-            for dbfile in databases:
-                with sqlite3.connect(dbfile) as db:
-                    check(ctx, db.execute('pragma integrity_check').fetchall() == [('ok',)],
-                          label + ': SQLite integrity: ' + dbfile.name)
-                    if dbfile.name == 'live.sqlite':
-                        check(ctx, db.execute('select value from state').fetchone()[0] > 0,
-                              label + ': committed descendant WAL recovered')
-            if label == 'default':
-                check(ctx, members['home/agent/host-link'].issym()
-                      and members['home/agent/private-link'].issym(), 'symlinks archived without traversal')
-                report = json.loads(data['home/agent/codex-report.json'])
-                history = data['home/agent/' + report['history']]
-                check(ctx, hashlib.sha256(history).hexdigest() == report['sha256']
-                      and report['thread'].encode() in history, 'offline Codex history retained: ' + report['version'])
-                state_db = next(verification.rglob('state_*.sqlite'))
-                with sqlite3.connect(state_db) as db:
-                    check(ctx, db.execute('select id from threads where id = ?', (report['thread'],)).fetchone()
-                          == (report['thread'],), 'offline Codex thread present in recovered state database')
-                check(ctx, bool(data['home/agent/tool dir/dind-writer']), 'DinD descendant writes archived')
-            else:
-                check(ctx, 'home/agent/unselected' not in members, label + ': narrow selection excludes other private files')
-            if label == 'narrow':
-                check(ctx, data['opt/archive-file'] == b'selected outside home'
-                      and 'symlink ancestor' in output and 'archive missing "/missing"' in output
-                      and 'archive skipped mount "/home/agent/project"' in output,
-                      'selected file, missing path, symlink ancestor and explicit mounted selection')
-
-
-# Exercise failed recovery with a real survivor in the same project. Producer
-# faults are deterministic; resource teardown, enforcement and isolation use
-# the real backend. Keep earlier records to catch cross-session cleanup/restore.
-def group_43(ctx):
-    state = Path(ctx.environment['HOME']) / '.membrane'
-    template = state / 'agent-root/home/agent'
-    template.mkdir(parents=True)
+    (wrapper / 'docker').write_text("""#!/bin/sh
+if [ "$1" = export ]; then touch "$EXPORT_MARKER"; exit 99; fi
+exec "$REAL_DOCKER" "$@"
+""")
+    (wrapper / 'docker').chmod(0o755)
+    env = dict(ctx.environment, PATH=str(wrapper) + os.pathsep + ctx.environment['PATH'],
+               EXPORT_MARKER=str(wrapper / 'exported'), REAL_DOCKER=shutil.which('docker'))
+    (state / 'config.yaml').write_text('persist: [/home/agent/.codex/, /opt/report]\n')
     workspace = ctx.workdir / 'workspace'
     workspace.mkdir()
-    (workspace / 'protected').write_text('sealed host fixture')
+    with Session(ctx, workspace, ['cat', '/home/agent/ephemeral'], options=['--no-trace'], name='private', env=env) as session:
+        check(ctx, 'reset' in session.wait() and not (state / 'sessions' / session.id / 'artifacts').exists(),
+              'no global config keeps template initialization without implicit persistence')
     (workspace / '.membrane.yaml').write_text(json.dumps({
-        'archive_paths': ['/home/agent/private'], 'sealed': ['protected'],
-    }))
-    wrapper = ctx.workdir / 'fault-bin'
-    wrapper.mkdir()
-    shim = wrapper / 'docker'
-    shutil.copy2(REPO_ROOT / 'scripts/testdata/archive-fault-docker.py', shim)
-    shim.chmod(0o755)
-    limited = wrapper / 'membrane-limited'
-    limited.write_text(f'''#!{sys.executable}
-import os, resource, signal, sys
-# This limit affects only this disposable CLI and its children, not the host's
-# disk or other sessions. Setup inputs/logs are small; the archive exceeds it.
-resource.setrlimit(resource.RLIMIT_FSIZE, (262144, 262144))
-signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-os.execv({ctx.membrane_cmd!r}, [{ctx.membrane_cmd!r}, *sys.argv[1:]])
-''')
-    limited.chmod(0o755)
-    command = ['python3', '-c', r'''import os, sys, time
+        'persist': ['/home/agent/.codex/empty', '/opt/results/', '/opt/results/nested/', '/opt/new',
+                    '/opt/unused/', '/opt/unused-file', '/parent/', '/live/subdir/'],
+        'args': ['--mount', f'type=bind,src={explicit},dst=/parent/child,readonly',
+                 '-v', f'{explicit}:/live:ro'],
+        'readonly': ['protected']}))
+    (workspace / 'protected').write_text('host')
+    command = ['python3', '-c', r'''import errno, os, sys, time
 from pathlib import Path
-name, status, large = sys.argv[1:]
-private = Path.home() / 'private'
-assert not private.exists(), 'private state restored from another session'
-private.mkdir()
-(private / 'owner').write_text(name)
-if large == 'true':
-    (private / 'payload').write_bytes(os.urandom(1024 * 1024))
-if name == 'cancel':
-    for i in range(3000):
-        Path('/tmp/archive-fault-event-' + str(i)).touch()
-Path(name + '-alive').write_text(str(time.monotonic_ns()))
-Path(name + '-ready').touch()
-while not Path(name + '-continue').exists():
-    assert (private / 'owner').read_text() == name
-    Path(name + '-alive').write_text(str(time.monotonic_ns()))
-    time.sleep(.02)
-Path(name + '-completed').touch()
-sys.exit(int(status))
+name = sys.argv[1]
+home = Path.home()
+state = home / '.codex'
+seed = state / 'seed'
+assert seed.read_text() == 'seed' and (state / 'empty').read_bytes() == b''
+assert not (state / 'live').exists() and not (home / '.cache/session-only').exists()
+assert (home / 'ephemeral').read_text() == 'reset'
+(home / 'ephemeral').write_text(name)
+(home / '.cache').mkdir(exist_ok=True)
+(home / '.cache/session-only').touch()
+assert (state / 'AGENTS.md').read_text() == 'local\n\n' + Path('/etc/membrane/AGENTS.md').read_text()
+for p, code in [(state/'AGENTS.md',errno.EROFS),(Path('protected'),errno.EPERM)]:
+    try:
+        p.write_text('bad')
+    except OSError as e:
+        assert e.errno == code or (p == Path("protected") and e.errno in (errno.EACCES,errno.EROFS)), e
+    else:
+        raise AssertionError(p)
+assert Path('/parent/child/marker').read_text() == Path('/live/marker').read_text() == 'host'
+assert Path('/opt/report').read_text() == 'initial' and Path('/opt/new').read_bytes() == b''
+for p in [state,seed,Path('/opt/report'),Path('/opt/new'),Path('/opt/results')]:
+    assert (p.stat().st_uid,p.stat().st_gid) == (os.getuid(),os.getgid()), (p,p.stat(),os.getuid(),os.getgid())
+for p in [seed,state/'live',Path('/opt/report'),Path('/opt/new'),Path('/opt/results/nested/out')]:
+    p.write_text(name)
+Path(name+'-ready').touch()
+while not Path(name+'-exit').exists():
+    time.sleep(.05)
+assert seed.read_text() == name
 ''']
-
-    def session_for(name, mode='', *, status=0):
-        gate = ctx.workdir / ('gate-' + name)
-        gate.mkdir()
-        env = dict(ctx.environment, PATH=str(wrapper) + os.pathsep + ctx.environment['PATH'],
-                   ARCHIVE_TEST_DIR=str(gate), ARCHIVE_TEST_MODE=mode,
-                   ARCHIVE_TEST_DOCKER=shutil.which('docker'))
-        session = Session(ctx, workspace, [*command, name, str(status), str(mode == 'write-error').lower()],
-                          options=[] if name == 'cancel' else ['--no-trace'], env=env, name=name)
-        if mode == 'write-error':
-            session.args[0] = str(limited)
-        return session, gate
-
-    retained = {}
-    survivor, survivor_gate = session_for('survivor')
-    with survivor:
-        survivor.wait_for('survivor-ready')
-        survivor_root = state / 'sessions' / survivor.id
-
-        def check_survivor(label):
-            before = (workspace / 'survivor-alive').read_bytes()
-            time.sleep(.1)
-            check(ctx, survivor.process.poll() is None and (survivor_root / 'runtime').is_dir()
-                  and (workspace / 'survivor-alive').read_bytes() != before,
-                  label + ': survivor and its private state remain live')
-            denied = run(ctx, ['docker', 'exec', 'membrane-agent-' + survivor.id,
-                              'cat', str(workspace / 'protected')], expected=None)
-            check(ctx, denied.returncode != 0 and 'Permission denied' in denied.stderr,
-                  label + ': survivor enforcement remains attached')
-        # Preparation must fail without touching a concurrent invocation's
-        # staged files or starting a workload, even in exactly the same project.
-        before = set((state / 'sessions').iterdir())
-        broken = template / 'broken'
-        broken.symlink_to('missing-target')
-        try:
-            result = membrane(ctx, ['touch', 'invalid-workload-started'], cwd=workspace, expected=1)
-            check(ctx, str(broken) in result.stderr and not (workspace / 'invalid-workload-started').exists(),
-                  'invalid template reports its path before workload execution')
-            failed_roots = set((state / 'sessions').iterdir()) - before
-            check(ctx, len(failed_roots) == 1 and all(not (root / 'runtime').exists()
-                      and not list(root.glob('artifacts*')) for root in failed_roots),
-                  'failed preparation removes only its disposable state')
-        finally:
-            broken.unlink()
-        check_survivor('invalid template')
-
-        # Go tests cover producer/status permutations. Here each fault exercises
-        # a distinct cleanup path against an actual concurrent session.
-        cases = [('first', '', 0), ('broken', 'broken', 37), ('missing-source', 'missing-source', 37),
-                 ('runtime-error', 'runtime-error', 0), ('write-error', 'write-error', 0),
-                 ('cancel', 'cancel', 0), ('service', '', 0), ('later', '', 0)]
-        for name, mode, status in cases:
-            session, gate = session_for(name, mode, status=status)
-            with session:
-                session.wait_for(name + '-ready')
-                root = state / 'sessions' / session.id
-                if mode == 'cancel':
-                    # Only this interruption checks delivered prefixes; group 40
-                    # covers normal live delivery, and 41 covers template/mounts.
-                    log = root / 'logs' / ('membrane-handler-' + session.id + '.log')
-                    trace = root / 'logs' / ('membrane-agent-' + session.id + '.jsonl.gz')
-                    delivered = b''
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if trace.exists():
-                            delivered = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(trace.read_bytes())
-                        if b'"type":' in delivered and log.exists() and log.stat().st_size:
-                            break
-                        time.sleep(.05)
-                    live_log = log.read_bytes()
-                    check(ctx, bool(live_log) and b'"type":' in delivered and session.process.poll() is None,
-                          'cancel: diagnostics and trace prefix delivered before interruption')
-                if name == 'service':
-                    run(ctx, ['docker', 'exec', 'membrane-handler-' + session.id,
-                              'python3', '-c', """import os, signal
-from pathlib import Path
-pids = [pid for pid in Path('/proc/1/task/1/children').read_text().split()
-        if Path('/proc/' + pid + '/comm').read_text().strip() == 'dns-proxy']
-assert len(pids) == 1, pids
-os.kill(int(pids[0]), signal.SIGKILL)
-"""])
-                elif mode == 'cancel':
-                    session.process.send_signal(signal.SIGTERM)
-                else:
-                    session.release(name + '-continue')
-                if mode != 'runtime-error':
-                    session.wait_for(gate / 'before-export', timeout=120)
-                    agent = 'membrane-agent-' + session.id
-                    if name in ('cancel', 'service'):
-                        check(ctx, inspect(ctx, agent)['State']['Status'] == 'exited', name + ': source stopped before recovery')
-                        cgroup = workload_cgroup(ctx, session)
-                        check(ctx, 'populated 0' in run(ctx, [*host_root(), 'cat', cgroup + '/cgroup.events']).stdout,
-                              name + ': no workload writers during recovery')
-                    if mode == 'missing-source':
-                        run(ctx, ['docker', 'rm', '-f', agent])
-                    (gate / 'export').touch()
-                if mode == 'cancel':
-                    session.wait_for(gate / 'producer-pid')
-                    partial = root / 'artifacts.tar.gz.partial'
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline and (not partial.exists() or partial.stat().st_size < 65536):
-                        time.sleep(.02)
-                    check(ctx, partial.exists() and partial.stat().st_size >= 65536 and session.process.poll() is None,
-                          'selected bytes stream to disk before producer EOF')
-                    session.process.send_signal(signal.SIGTERM)
-                    session.wait_for(gate / 'cleanup-started')
-                    # Further signals during cleanup must not discard the
-                    # partial file or prevent teardown of owned resources.
-                    session.process.send_signal(signal.SIGHUP)
-                    (gate / 'cleanup-release').touch()
-                expected = None if name in ('cancel', 'service') else (status or (1 if mode else 0))
-                output = session.wait(expected=expected, timeout=180)
-                if expected is None:
-                    check(ctx, session.process.returncode != 0, name + ': original failure remains nonzero')
-                archive = root / 'artifacts.tar.gz'
-                partial = root / 'artifacts.tar.gz.partial'
-                if mode:
-                    check(ctx, 'archive failed:' in output and not archive.exists()
-                          and 'archive saved to' not in output, name + ': failed collection never published')
-                    if mode != 'runtime-error':
-                        check(ctx, partial.exists() and partial.stat().st_mode & 0o777 == 0o600
-                              and 'incomplete archive retained' in output, name + ': private partial retained and reported')
-                    else:
-                        check(ctx, not partial.exists(), 'unavailable runtime creates no misleading archive')
-                    diagnostic = {'broken': 'injected archive producer failure',
-                                  'missing-source': 'No such container', 'runtime-error': 'injected archive runtime transport failure',
-                                  'write-error': 'file too large', 'cancel': 'context canceled'}[mode]
-                    check(ctx, diagnostic.lower() in output.lower(), name + ': collection failure cause retained')
-                else:
-                    with tarfile.open(archive, 'r:gz') as content:
-                        check(ctx, content.extractfile('home/agent/private/owner').read().decode() == name,
-                              name + ': archive retains this session private marker')
-                if name == 'service':
-                    check(ctx, 'dns-proxy' in output and 'handler' in output
-                          and not (workspace / 'service-completed').exists(),
-                          'required-service failure stays visible; workload is never resumed')
-                if mode == 'cancel':
-                    try:
-                        os.kill(int((gate / 'producer-pid').read_text()), 0)
-                    except ProcessLookupError:
-                        pass
-                    else:
-                        raise TestFailure('cancelled export producer survived cleanup')
-                    check(ctx, True, 'cancelled producer reaped before resource cleanup')
-                calls = [json.loads(line) for line in (gate / 'calls.jsonl').read_text().splitlines()]
-                check(ctx, sum(args[0] == 'start' for args in calls) == 1,
-                      name + ': no workload restart during recovery')
+    with ExitStack() as stack:
+        sessions = {}
+        for name in ('one', 'two', 'later'):
+            session = Session(ctx, workspace, [*command, name], name=name, env=env,
+                              options=['--no-global-config=false'] if name == 'one' else ['--no-global-config=false','--no-trace'])
+            stack.enter_context(session)
+            session.wait_for(name + '-ready')
+            root = state / 'sessions' / session.id
+            artifacts = root / 'artifacts'
+            sessions[name] = (session, artifacts)
+            agent = inspect(ctx, 'membrane-agent-' + session.id)
+            mounts = {m['Destination']: m for m in agent['Mounts']}
+            check(ctx, agent['HostConfig']['Runtime'] == 'sysbox-runc'
+                  and mounts['/home/agent/.codex']['RW'] and not mounts['/home/agent/.codex/AGENTS.md']['RW']
+                  and '/opt/results/nested' not in mounts and '/home/agent/.codex/empty' not in mounts,
+                  name + ': Sysbox, consolidated binds and read-only Codex guidance')
+            check_handler(ctx, session, traced=name == 'one', policy=True)
+            check(ctx, root.stat().st_mode & 0o777 == artifacts.stat().st_mode & 0o777 == 0o700
+                  and (artifacts / 'home/agent/.codex').stat().st_mode & 0o777 == 0o700
+                  and (artifacts / 'home/agent/.codex/seed').stat().st_mode & 0o777 == 0o600
+                  and (artifacts / 'opt/report').stat().st_mode & 0o777 == 0o600,
+                  name + ': private session and template modes')
+            check(ctx, (artifacts / 'opt/unused').is_dir() and (artifacts / 'opt/unused-file').read_bytes() == b''
+                  and not (artifacts / 'parent').exists() and not (artifacts / 'live').exists()
+                  and not (explicit / 'subdir').exists() and 'skipping persist /parent' in session.output()
+                  and 'skipping persist /live/subdir' in session.output(),
+                  name + ': unused paths created, explicit parent/child mounts win')
+            for path in ['home/agent/.codex/live', 'home/agent/.codex/seed', 'opt/report', 'opt/new', 'opt/results/nested/out']:
+                f = artifacts / path
+                check(ctx, f.read_text() == name and (f.stat().st_uid, f.stat().st_gid) == (os.getuid(), os.getgid()), name + ': live host write ' + path)
+            if name == 'one':
+                continue
+            if name == 'two':
+                session.process.send_signal(signal.SIGTERM)
+                session.wait(expected=None)
+                check(ctx, session.process.returncode != 0, 'interrupted session reports failure')
                 cleaned(ctx, session)
-                check(ctx, not (root / 'runtime').exists(), name + ': disposable inputs removed')
-                if mode == 'cancel':
-                    log = log.with_suffix('.log.gz')
-                    with gzip.open(log, 'rb') as stream:
-                        check(ctx, stream.read().startswith(live_log), 'cancel: delivered diagnostics retained')
-                    recovered = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(trace.read_bytes())
-                    check(ctx, recovered.startswith(delivered), 'cancel: delivered trace prefix retained')
-                    for path in (log, trace):
-                        retained[path] = hashlib.sha256(path.read_bytes()).digest()
-                check_survivor(name)
-                if name in ('first', 'broken'):
-                    path = archive if name == 'first' else partial
-                    retained[path] = hashlib.sha256(path.read_bytes()).digest()
-                if name == 'first':
-                    # A malformed retained artifact would break an eager restore
-                    # path; later launches must ignore historical archive input.
-                    old = state / 'sessions/0000000000000000/artifacts.tar.gz'
-                    old.parent.mkdir(mode=0o700)
-                    old.write_bytes(b'not an input archive')
-                    old.chmod(0o600)
-                    retained[old] = hashlib.sha256(old.read_bytes()).digest()
-        survivor.release('survivor-continue')
-        survivor.wait_for(survivor_gate / 'before-export')
-        (survivor_gate / 'export').touch()
-        survivor.wait(timeout=180)
-        cleaned(ctx, survivor)
-        with tarfile.open(survivor_root / 'artifacts.tar.gz', 'r:gz') as content:
-            check(ctx, content.extractfile('home/agent/private/owner').read() == b'survivor',
-                  'survivor retains its own private changes after concurrent failures')
-        check(ctx, all(hashlib.sha256(path.read_bytes()).digest() == digest for path, digest in retained.items()),
-              'failure sequence and last cleanup preserve earlier archive, partial, log and trace')
-    check(ctx, not list((state / 'sessions').glob('*/runtime')), 'all disposable state removed')
+                session = sessions['one'][0]
+            session.release(('one' if name == 'two' else name) + '-exit')
+            session.wait()
+            cleaned(ctx, session)
+    trace_events(ctx, next((sessions['one'][1].parent / 'logs').glob('*.jsonl.gz')))
+    for name, (_, artifacts) in sessions.items():
+        check(ctx, (artifacts / 'home/agent/.codex/seed').read_text() == name
+              and (artifacts / 'opt/new').read_text() == name
+              and not (artifacts / 'home/agent/.cache').exists() and not (artifacts / 'home/agent/ephemeral').exists()
+              and not (artifacts.parent / 'runtime').exists(), name + ': only selected state survives')
+    check(ctx, seed.read_text() == 'seed' and (template / 'opt/report').read_text() == 'initial'
+          and not (codex / 'live').exists() and not (wrapper / 'exported').exists(), 'template intact and no export')
 
 
 def group_44(ctx):
@@ -3170,8 +2902,7 @@ GROUPS = {
     39: TestGroup("workspace configuration trust, persistence and strict parsing", group_39),
     40: TestGroup("private session outputs, live delivery and runtime cleanup", group_40),
     41: TestGroup("private agent state, nested mount precedence and failed-copy cleanup", group_41),
-    42: TestGroup("selected private archives, stopped writers and backend mount exclusion", group_42),
-    43: TestGroup("archive failures, cancellation and concurrent private-state isolation", group_43),
+    42: TestGroup("live session persistence and interrupted workloads", group_42),
     44: TestGroup("absolute-form HTTP/1 rejection and explanatory HTTP responses", group_44),
 }
 
@@ -3257,16 +2988,6 @@ def main():
             print(f"FAIL {error}")
             return 1
         print(result.stdout + result.stderr, end="", flush=True)
-
-    if sys.platform == "linux" and os.geteuid() != 0:
-        print("membrane tests: requesting sudo for workload cgroup setup and cleanup", file=sys.stderr, flush=True)
-        # Authenticate after the build, in the foreground before workers
-        # redirect I/O. Native workers retain this terminal via start_process().
-        try:
-            subprocess.run(["sudo", "-v"], check=True)
-        except (OSError, subprocess.CalledProcessError) as error:
-            print(f"FAIL host sudo authentication: {error}", file=sys.stderr)
-            return 1
 
     # Home is shared by Colima, whereas macOS /private/tmp need not be.
     artifacts = Path.home() / ".membrane/tmp"

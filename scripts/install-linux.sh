@@ -22,6 +22,50 @@ error() {
     exit 1
 }
 
+# Sysbox 0.7.1 needs FUSE mounts outside Ubuntu's default fusermount3
+# destinations. See https://github.com/nestybox/sysbox/issues/947.
+configure_sysbox_apparmor() (
+    local profile=/etc/apparmor.d/fusermount3 override=/etc/apparmor.d/local/fusermount3
+    [[ ${MEMBRANE_COLIMA:-0} != 1 && -f $profile && -r /sys/module/apparmor/parameters/enabled ]] || return 0
+    grep -qx Y /sys/module/apparmor/parameters/enabled || return 0
+    local profiles
+    profiles=$(sudo cat /sys/kernel/security/apparmor/profiles) || error "Cannot check loaded AppArmor profiles. Check securityfs."
+    grep -Fxq 'fusermount3 (enforce)' <<<"$profiles" || return 0
+
+    local mount='mount fstype=fuse options=(rw,nosuid,nodev) sysboxfs -> /var/lib/sysboxfs/*/,'
+    local umount='umount /var/lib/sysboxfs/*/,'
+    local rules missing=() tmp
+    rules=$(sudo apparmor_parser -p -K "$profile" | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*//; s/[[:space:]]*$//') ||
+        error "Cannot inspect $profile. Check apparmor_parser and the local policy."
+    # Also recognize the broader rules suggested in the upstream issue.
+    grep -Fxq -e "$mount" -e 'mount fstype=@{fuse_types} options=(nosuid,nodev,rw) -> /var/lib/sysboxfs/**/,' <<<"$rules" || missing+=("$mount")
+    grep -Fxq -e "$umount" -e 'umount /var/lib/sysboxfs/**/,' <<<"$rules" || missing+=("$umount")
+    ((${#missing[@]})) || return 0
+
+    grep -Eq '^[[:space:]]*#?include[[:space:]]+(if exists )?<local/fusermount3>' "$profile" ||
+        error "No local/fusermount3 include in $profile. Configure Sysbox FUSE access manually."
+    [[ -d ${override%/*} && -x ${override%/*} && ! -L ${override%/*} && ! -L $override ]] ||
+        error "Expected a regular local override under /etc/apparmor.d/local. Inspect $override."
+    tmp=$(sudo mktemp "$override.XXXXXXXX")
+    trap 'sudo rm -f "$tmp"' EXIT
+    if [[ -e $override ]]; then
+        [[ -f $override ]] || error "Expected a regular file at $override."
+        sudo cp -p "$override" "$tmp"
+    else
+        sudo chmod 0644 "$tmp"
+    fi
+    printf '%s\n' '' '# Membrane: Sysbox FUSE mounts' "${missing[@]}" | sudo tee -a "$tmp" >/dev/null
+    if [[ -e $override ]]; then sudo ln "$override" "$tmp.old"; fi
+    sudo mv -T "$tmp" "$override"
+    # The parser validates the entire profile before replacing it in the kernel.
+    if ! sudo apparmor_parser -r -K "$profile"; then
+        if [[ -e $tmp.old ]]; then sudo mv -T "$tmp.old" "$override"; else sudo rm -f "$override"; fi
+        error "Failed to load $profile. Restored the previous local configuration."
+    fi
+    sudo rm -f "$tmp.old"
+    info "Authorized Sysbox FUSE mounts in $override."
+)
+
 enable_sysbox() {
     # Sysbox CE 0.7.1 supplies these three enableable units. The wrapper binds
     # both components and is WantedBy=multi-user.target; components are
@@ -61,6 +105,80 @@ After=sysbox.service'
     info "Colima Docker startup pulls in Sysbox before starting containers."
 }
 
+# Run in a subshell so the EXIT trap covers only this installation.
+install_cgroup_sudoers() (
+    [[ "${MEMBRANE_COLIMA:-0}" != 1 ]] || return 0
+    local uid=$UID login=()
+    if ((uid == 0)); then
+        uid=${SUDO_UID:-0}
+        [[ "$uid" =~ ^[0-9]+$ ]] || error "Invalid SUDO_UID."
+        [[ "$uid" != 0 ]] || return 0
+        login=(sudo -u "#$uid" --)
+    fi
+    local helper=/usr/libexec/membrane-cgroup dest=/etc/sudoers.d/membrane-$uid
+    local marker="# Managed by Membrane for UID $uid" dir mode
+    for dir in / /usr /usr/libexec /etc /etc/sudoers.d; do
+        [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == 0 ]] || error "Expected a root-owned directory at $dir."
+        mode=$(stat -c %a "$dir")
+        (((8#$mode & 022) == 0)) || error "Unsafe write permissions on $dir."
+    done
+    if sudo test -e "$helper" || sudo test -L "$helper"; then
+        ! sudo test -L "$helper" && sudo test -f "$helper" && [[ $(sudo sed -n '2p' "$helper") == '# Membrane cgroup control' ]] ||
+            error "Refusing to replace unmanaged $helper."
+    fi
+    if sudo test -e "$dest" || sudo test -L "$dest"; then
+        ! sudo test -L "$dest" && sudo test -f "$dest" && [[ $(sudo head -n1 "$dest") == "$marker" ]] ||
+            error "Refusing to replace unmanaged $dest."
+    fi
+
+    # Stage on each destination filesystem. Keep the previous files until
+    # both drivers have worked under the intended account.
+    local tmp grant="" cleanup=() published=() file backup
+    tmp=$(sudo mktemp /usr/libexec/.membrane-XXXXXXXX)
+    trap '
+        if ((${#cleanup[@]})); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
+        for file in "${published[@]}"; do
+            if [[ $file == "$dest" ]]; then backup=$grant.old; else backup=$tmp.old; fi
+            if sudo test -e "$backup"; then sudo mv -fT "$backup" "$file"; else sudo rm -f "$file"; fi
+        done
+        sudo rm -f "$tmp" "$tmp.old"
+        if [[ -n $grant ]]; then sudo rm -f "$grant" "$grant.old"; fi
+    ' EXIT
+    grant=$(sudo mktemp "/etc/sudoers.d/.membrane-$uid.XXXXXXXX")
+    sudo install -o root -g root -m 0755 "$SCRIPT_DIR/membrane-cgroup" "$tmp"
+    sudo tee "$grant" >/dev/null <<RULE
+$marker
+#$uid ALL=(root:root) NOPASSWD: NOSETENV: $helper
+RULE
+    sudo chown root:root "$grant"
+    sudo chmod 0440 "$grant"
+    sudo visudo -c -f "$grant" || error "Invalid Membrane sudoers rule."
+    if sudo test -f "$helper"; then sudo ln "$helper" "$tmp.old"; fi
+    if sudo test -f "$dest"; then sudo ln "$dest" "$grant.old"; fi
+    published=("$helper")
+    sudo mv -fT "$tmp" "$helper"
+    published=("$dest" "$helper")
+    sudo mv -fT "$grant" "$dest"
+    sudo visudo -c >/dev/null || error "Check sudoers configuration and include order."
+
+    local id name driver as_root=("${login[@]}" /usr/bin/sudo -kn -- "$helper")
+    id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' ')
+    name="membraneu${uid}s$id"
+    for driver in cgroupfs systemd; do
+        "${as_root[@]}" "$driver" start "$id" || error "Cannot start $driver cgroup. Check sudoers authorization for UID $uid."
+        if [[ $driver == systemd ]]; then
+            cleanup=(/usr/bin/systemctl stop "$name.slice")
+        else
+            cleanup=(/usr/bin/rmdir "/sys/fs/cgroup/$name")
+        fi
+        "${as_root[@]}" "$driver" kill "$id" || error "Cannot terminate $driver cgroup."
+        "${as_root[@]}" "$driver" stop "$id" || error "Cannot remove $driver cgroup."
+        cleanup=()
+    done
+    published=()
+    info "Verified noninteractive cgroup authorization in $dest."
+)
+
 # Allow the setup helpers to be exercised against fixture commands without
 # running package installation or smoke tests.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
@@ -78,6 +196,7 @@ command -v python3 &>/dev/null || error "python3 is required for kernel/boot con
 ARCH=$(dpkg --print-architecture) # amd64 or arm64
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+install_cgroup_sudoers
 sudo env MEMBRANE_CONFIGURE_BPF_LSM="${MEMBRANE_CONFIGURE_BPF_LSM:-0}" \
     python3 "$SCRIPT_DIR/setup-bpf-lsm.py"
 
@@ -171,6 +290,7 @@ fi
 # An already installed Sysbox still needs its services after a VM restart.
 enable_sysbox
 configure_colima_sysbox
+configure_sysbox_apparmor
 runtime_registered "sysbox-runc" || error "Sysbox services are active but sysbox-runc is not registered with Docker."
 info "Running smoke tests..."
 

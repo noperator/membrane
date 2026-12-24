@@ -6,7 +6,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # No agent/template program is executed when this list is consumed on the host.
 {
     printf '%s\n' /usr/local/bin/entrypoint.sh /usr/local/share/membrane/startup-paths \
-        /etc/passwd /etc/group /etc/nsswitch.conf \
+        /usr/local/share/membrane/accounts /etc/passwd /etc/group /etc/nsswitch.conf \
         /etc/ld.so.preload /etc/ld.so.cache
     # ld.so.conf and ld.so.conf.d are inputs to ldconfig, which startup does not
     # run. Only the loader's active cache/preload files need protection here.
@@ -22,7 +22,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
         /usr/local/share/ca-certificates/membrane-ca.crt
     # Absolute invocations need only their actual path and resolved image target.
     # mkdir/dirname are build-time helpers, unused by the bundled startup path.
-    for command in bash sh ip sysctl cp update-ca-certificates /usr/bin/python3 \
+    for command in bash sh ip sysctl cp update-ca-certificates getent groupmod usermod chown \
         /usr/sbin/capsh /usr/sbin/gosu dockerd containerd /usr/bin/crun runc docker-init docker-proxy containerd-shim-runc-v2 \
         iptables ip6tables seq sleep \
         mktemp rm ln basename readlink sed find sort openssl chmod cat run-parts wc mv; do
@@ -42,8 +42,5 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
         ldd "$program" 2>/dev/null | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' |
             while IFS= read -r library; do dirname "$(readlink -f "$library")"; done
     done
-    # Isolated Python still imports the stdlib and its extension modules. Keep
-    # the tree rather than maintaining a version-dependent transitive import list.
-    python3 -I -S -c 'import sysconfig; print(sysconfig.get_path("stdlib"))'
 } >/usr/local/share/membrane/startup-paths
 sort -u /usr/local/share/membrane/startup-paths -o /usr/local/share/membrane/startup-paths

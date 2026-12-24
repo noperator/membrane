@@ -1,0 +1,25 @@
+#!/bin/bash -p
+# Membrane cgroup control
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin
+
+[[ $EUID == 0 && $- == *p* && $# == 3 ]] || exit 64
+[[ ${SUDO_UID:-} =~ ^[1-9][0-9]{0,9}$ ]] || exit 64
+((SUDO_UID < 4294967295)) || exit 64
+[[ $3 =~ ^[0123456789abcdef]{16}$ ]] || exit 64
+name="membraneu${SUDO_UID}s$3"
+case "$1" in
+systemd) name+=.slice ;;
+cgroupfs) ;;
+*) exit 64 ;;
+esac
+path="/sys/fs/cgroup/$name"
+case "$1:$2" in
+systemd:start | systemd:stop)
+    exec -c /usr/bin/systemctl --no-pager --no-ask-password --job-mode=fail "$2" "$name"
+    ;;
+cgroupfs:start) exec -c /usr/bin/mkdir "$path" ;;
+cgroupfs:stop) exec -c /usr/bin/rmdir "$path" ;;
+systemd:kill | cgroupfs:kill) printf '1\n' >"$path/cgroup.kill" ;;
+*) exit 64 ;;
+esac

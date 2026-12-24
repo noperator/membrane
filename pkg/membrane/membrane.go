@@ -38,6 +38,12 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 
+	// Dependency setup may need installer files from the update.
+	if !noUpdate && onMain(repoDir) {
+		if err := checkAndUpdate(repoDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
+		}
+	}
 	if err := ensureDeps(repoDir); err != nil {
 		return err
 	}
@@ -48,12 +54,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 	membraneDir := filepath.Join(home, ".membrane")
 
-	if !noUpdate {
-		if err := checkAndUpdate(repoDir); err != nil {
-			// Non-fatal: warn and continue.
-			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
-		}
-	}
 	// Initialize from the available repository, preserving user edits on updates.
 	if err := writeDefaultFiles(membraneDir); err != nil {
 		return err
@@ -104,11 +104,11 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	if err != nil {
 		return err
 	}
-	// Retained logs stay in the session; only its disposable files are removed.
+	// Logs and artifacts stay in the session. Only runtime inputs are disposable.
 	// Register before container teardown so mounted inputs outlive the workload.
 	stagedRoot := filepath.Join(s.runtimeDir, "agent-root")
 	defer func() {
-		retErr = errors.Join(retErr, removePreparedAgentRoot(stagedRoot), os.RemoveAll(s.runtimeDir))
+		retErr = errors.Join(retErr, removePrivateTree(stagedRoot), os.RemoveAll(s.runtimeDir))
 	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
@@ -116,7 +116,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 	s.directoryMounts = mounts
-	s.archivePaths = cfg.ArchivePaths
 	s.policyRoots = make(map[int]string)
 	for _, entry := range policy {
 		s.policyRoots[entry.Root] = mounts[entry.Root].Path
@@ -138,9 +137,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		if err != nil {
 			return fmt.Errorf("resolve trace log path: %w", err)
 		}
-	}
-	if err := checkBPFLSM(ctx); err != nil {
-		return err
 	}
 
 	policyFile := ""
@@ -181,6 +177,10 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 	if len(instructions) != 0 {
 		codexDir := filepath.Join(stagedRoot, "home/agent/.codex")
+		// Otherwise Docker creates a root-owned parent for the instruction bind.
+		if err := os.MkdirAll(codexDir, 0755); err != nil {
+			return fmt.Errorf("prepare Codex directory: %w", err)
+		}
 		codexName, codexInstructions := "AGENTS.md", ""
 		for _, name := range []string{"AGENTS.override.md", "AGENTS.md"} {
 			data, err := os.ReadFile(filepath.Join(codexDir, name))
@@ -232,7 +232,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return fmt.Errorf("start session: %w", err)
 	}
 
-	args, err := buildAgentArgs(workspaceDir, cfg, passthrough, s, gatewayIP, hasSysbox())
+	args, err := prepareAgent(ctx, workspaceDir, cfg, passthrough, s, gatewayIP, hasSysbox())
 	if err != nil {
 		return err
 	}
@@ -240,13 +240,13 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	return runAgent(ctx, s, args)
 }
 
-func checkAndUpdate(repoDir string) error {
-	// Skip update if not on main (e.g. src is a symlink to a dev working dir).
+// The managed checkout may be a symlink to a development branch.
+func onMain(repoDir string) bool {
 	branchOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
-	if err != nil || strings.TrimSpace(string(branchOut)) != "main" {
-		return nil
-	}
+	return err == nil && strings.TrimSpace(string(branchOut)) == "main"
+}
 
+func checkAndUpdate(repoDir string) error {
 	remote, err := remoteCommit()
 	if err != nil {
 		return err
@@ -273,9 +273,5 @@ func checkAndUpdate(repoDir string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "Updating to %s...\n", remote[:7])
-	if err := update(repoDir); err != nil {
-		return err
-	}
-
-	return buildImages(repoDir)
+	return update(repoDir)
 }

@@ -232,6 +232,161 @@ class ServiceSetupTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
 
+    @unittest.skipUnless(shutil.which("visudo") and sys.platform == "linux", "requires Linux visudo")
+    def test_cgroup_sudoers(self):
+        # A bad upgrade must restore both the shared executable and the user's
+        # previous grant. Only the sudoers syntax check uses the real parser.
+        script = self.root / "install-linux.sh"
+        source = (SCRIPTS / script.name).read_text()
+        script.write_text(source.replace("/etc/sudoers.d", str(self.root)).replace("/usr/libexec", str(self.root))
+                          .replace("/usr/bin/sudo", "sudo"))
+        commands = r'''
+source "$1"
+SCRIPT_DIR=$2
+stat() {
+    if [[ $2 == %u ]]; then echo 0; else echo 755; fi
+}
+sudo() {
+    case "$1" in
+        -u) shift 3; "$@" ;;
+        -kn) [[ "$5" != kill || -z "$FAIL_KILL" ]] ;;
+        visudo) if [[ $# == 4 ]]; then command "$@"; fi ;;
+        chown|/usr/bin/rmdir) return 0 ;;
+        install) shift 5; command install "$@" ;;
+        tee) /usr/bin/tee "$2" ;;
+        test|mktemp|chmod|head|sed|ln|mv|rm) command "$@" ;;
+        *) exit 99 ;;
+    esac
+}
+install_cgroup_sudoers
+'''
+        def install(fail="", colima="0"):
+            env = dict(self.env, SUDO_UID="1000", FAIL_KILL=fail, MEMBRANE_COLIMA=colima)
+            return subprocess.run(["bash", "-c", commands, "bash", script, SCRIPTS], env=env, capture_output=True, text=True)
+
+        uid = os.getuid() or 1000
+        dest = self.root / f"membrane-{uid}"
+        helper = self.root / "membrane-cgroup"
+        self.assertEqual(install(colima="1").returncode, 0)
+        self.assertFalse(helper.exists() or dest.exists())
+        self.assertNotEqual(install("1").returncode, 0)
+        self.assertFalse(helper.exists() or dest.exists())
+        marker = f"# Managed by Membrane for UID {uid}\n"
+        dest.write_text(marker + "# old rule\n")
+        for _ in range(2):
+            result = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(dest.read_text(), marker + f"#{uid} ALL=(root:root) NOPASSWD: NOSETENV: {helper}\n")
+            self.assertEqual(helper.read_bytes(), (SCRIPTS / helper.name).read_bytes())
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o440)
+        self.assertEqual(helper.stat().st_mode & 0o777, 0o755)
+        dest.unlink()
+        dest.write_text(marker + "# previous grant\n")
+        helper.write_text("#!/bin/bash -p\n# Membrane cgroup control\n# old\n")
+        original = (dest.read_bytes(), helper.read_bytes())
+        self.assertNotEqual(install("1").returncode, 0)
+        self.assertEqual((dest.read_bytes(), helper.read_bytes()), original)
+        for file in (helper, dest):
+            file.write_text("# local admin\n")
+            self.assertNotEqual(install().returncode, 0)
+            self.assertEqual(file.read_text(), "# local admin\n")
+            file.unlink()
+        self.assertFalse(list(self.root.glob(".membrane-*")))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux privileged Bash helper")
+    def test_cgroup_arguments(self):
+        # Sudoers allows arbitrary arguments. Exercise the validation boundary
+        # without privileges, using only a scratch hierarchy and no systemd.
+        helper = self.root / "membrane-cgroup"
+        source = (SCRIPTS / helper.name).read_text()
+        helper.write_text(source.replace("$EUID == 0", "1 == 1").replace("/sys/fs/cgroup", str(self.root))
+                          .replace("/usr/bin/systemctl", "/bin/false"))
+        helper.chmod(0o755)
+        sid = "0123456789abcdef"
+        env = dict(self.env, SUDO_UID="1234", BASHOPTS="nocasematch", BASH_ENV="/dev/null", PATH="/nonexistent")
+        args = ["cgroupfs", "start", sid]
+        for invalid in ([], args[:2], args + ["extra"], ["SYSTEMD", "start", sid], ["systemd", "restart", sid],
+                        ["cgroupfs", "--help", sid], [*args[:2], "../" + sid], [*args[:2], sid.upper()], [*args[:2], sid[1:]]):
+            self.assertEqual(subprocess.run([helper, *invalid], env=env).returncode, 64, invalid)
+        for uid in ("", "0", "4294967295", "1/2"):
+            self.assertEqual(subprocess.run([helper, *args], env=dict(env, SUDO_UID=uid)).returncode, 64)
+        subprocess.run([helper, *args], env=env, check=True)
+        path = self.root / f"membraneu1234s{sid}"
+        subprocess.run([helper, "cgroupfs", "kill", sid], env=env, check=True)
+        self.assertEqual((path / "cgroup.kill").read_text(), "1\n")
+
+    def test_sysbox_apparmor(self):
+        # A package upgrade or repeated setup must preserve local policy, even
+        # when the parser rejects the new profile. Never load real kernel policy.
+        script = self.root / "install-linux.sh"
+        script.write_text((SCRIPTS / script.name).read_text()
+                          .replace("/etc/apparmor.d", str(self.root))
+                          .replace("/sys/module/apparmor/parameters/enabled", str(self.root / "enabled"))
+                          .replace("/sys/kernel/security/apparmor/profiles", str(self.root / "profiles")))
+        profile = self.root / "fusermount3"
+        override = self.root / "local/fusermount3"
+        override.parent.mkdir()
+        reloads = self.root / "reloads"
+        commands = r'''
+source "$1"
+sudo() {
+    case "$1" in
+        apparmor_parser)
+            [[ $3 == -K && $4 == "$SETUP_FIXTURE/fusermount3" ]] || exit 99
+            if [[ $2 == -p ]]; then
+                cat "$4"
+                if [[ -f $SETUP_FIXTURE/local/fusermount3 ]]; then cat "$SETUP_FIXTURE/local/fusermount3"; fi
+            else
+                echo "$2" >> "$SETUP_FIXTURE/reloads"
+                [[ -z $FAIL ]]
+            fi ;;
+        cat|cp|mktemp|ln|mv|rm|chmod|tee) command -p "$@" ;;
+        *) exit 99 ;;
+    esac
+}
+configure_sysbox_apparmor
+'''
+        def install(fail="", colima="0"):
+            result = subprocess.run(["bash", "-c", commands, "bash", script], capture_output=True, text=True,
+                                    env=dict(self.env, FAIL=fail, MEMBRANE_COLIMA=colima))
+            self.assertEqual(result.returncode == 0, not fail, result.stderr)
+
+        enabled = self.root / "enabled"
+        enabled.write_text("Y\n")
+        (self.root / "profiles").write_text("fusermount3 (enforce)\n")
+        install()  # No packaged profile.
+        parent = "  include if exists <local/fusermount3>\n"
+        profile.write_text(parent)
+        install(colima="1")
+        enabled.write_text("N\n")
+        install()
+        enabled.unlink()
+        install()
+        self.assertFalse(override.exists() or reloads.exists())
+        enabled.write_text("Y\n")
+        profile.write_text("# no local include\n")
+        install(fail="1")
+        profile.write_text("mount fstype=@{fuse_types} options=(nosuid,nodev,rw) -> /var/lib/sysboxfs/**/,\n"
+                           "umount /var/lib/sysboxfs/**/,\n")
+        install()
+        self.assertFalse(override.exists() or reloads.exists())
+        profile.write_text(parent)
+        install(fail="1")
+        self.assertFalse(override.exists())
+        admin = "# local rules\n/opt/example r,\n"
+        override.write_text(admin)
+        override.chmod(0o640)
+        install(fail="1")
+        self.assertEqual(override.read_text(), admin)
+        install()
+        install()
+        self.assertEqual(profile.read_text(), parent)
+        self.assertEqual(override.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(override.read_text(), admin + "\n# Membrane: Sysbox FUSE mounts\n"
+                         "mount fstype=fuse options=(rw,nosuid,nodev) sysboxfs -> /var/lib/sysboxfs/*/,\n"
+                         "umount /var/lib/sysboxfs/*/,\n")
+        self.assertEqual(reloads.read_text().splitlines(), ["-r"] * 3)
+
     def test_sysbox_enablement_and_repeated_setup(self):
         units = ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service")
         state = {"units": dict.fromkeys(units, "disabled")}

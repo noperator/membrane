@@ -2,7 +2,6 @@ package membrane
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,47 +12,6 @@ func hostFixtureCommand(t *testing.T, dir, name, script string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0700); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestBPFLSMPreflight(t *testing.T) {
-	for _, test := range []struct {
-		name, lsms, procConfig, bootConfig, want string
-	}{
-		{"active without config", "capability,bpf", "", "", ""},
-		{"active with config", "bpf,yama", "CONFIG_BPF_LSM=y", "", ""},
-		{"inactive proc config", "yama", "CONFIG_BPF_LSM=y", "", "supported but not active"},
-		{"inactive boot config", "yama", "", "CONFIG_BPF_LSM=y", "supported but not active"},
-		{"unsupported", "yama", "# CONFIG_BPF_LSM is not set", "", "does not support BPF LSM"},
-		{"proc config takes precedence", "yama", "CONFIG_BPF_LSM=y", "# CONFIG_BPF_LSM is not set", "supported but not active"},
-		{"unknown", "yama", "", "", "cannot determine kernel BPF LSM support"},
-		{"unreadable lsm list", "", "", "", "cannot determine kernel BPF LSM support"},
-		{"unreadable lsm list with support", "", "CONFIG_BPF_LSM=y", "", "check the Docker host's securityfs mount"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			hostFixtureCommand(t, dir, "cat", `case "$1" in
-/sys/kernel/security/lsm) [ -n "$TEST_LSMS" ] && printf '%s\n' "$TEST_LSMS" ;;
-/boot/config-*) [ -n "$TEST_BOOT_CONFIG" ] && printf '%s\n' "$TEST_BOOT_CONFIG" ;;
-*) exit 1 ;;
-esac
-`)
-			hostFixtureCommand(t, dir, "gzip", `[ -n "$TEST_PROC_CONFIG" ] && printf '%s\n' "$TEST_PROC_CONFIG"`)
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("TEST_LSMS", test.lsms)
-			t.Setenv("TEST_PROC_CONFIG", test.procConfig)
-			t.Setenv("TEST_BOOT_CONFIG", test.bootConfig)
-			cmd := exec.Command("sh", "-seu")
-			cmd.Stdin = strings.NewReader(bpfLSMPreflight)
-			out, err := cmd.CombinedOutput()
-			if test.want == "" {
-				if err != nil {
-					t.Fatalf("preflight failed: %s: %v", out, err)
-				}
-			} else if err == nil || !strings.Contains(string(out), test.want) {
-				t.Fatalf("want failure %q; got %s (%v)", test.want, out, err)
-			}
-		})
 	}
 }
 
@@ -81,5 +39,84 @@ func TestCheckSysboxServices(t *testing.T) {
 				t.Fatalf("want %q, got %v", test.want, err)
 			}
 		})
+	}
+}
+
+// A failed or ambiguous read must never authorize detaching enforcement.
+func TestWorkloadEmptyRequiresValidEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cgroup.events")
+	reject := func() {
+		t.Helper()
+		if empty, err := workloadEmpty(dir); empty || err == nil {
+			t.Fatalf("accepted invalid cgroup state: empty=%v err=%v", empty, err)
+		}
+	}
+	reject() // missing
+	for _, data := range []string{
+		"", "frozen 0\n", "populated\n", "populated 2\n", "populated 0 extra\n",
+		"populated 0\npopulated 0\n", "populated 0\npopulated 1\n",
+		"populated 0\nfrozen 2\n", "populated 0\nnew_counter ?\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reject()
+	}
+	// New counters and field ordering must not prevent a verified drain.
+	for value, wantEmpty := range map[string]bool{"0": true, "1": false} {
+		data := "frozen 0\npopulated " + value + "\nnew_counter 42\n"
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if empty, err := workloadEmpty(dir); err != nil || empty != wantEmpty {
+			t.Fatalf("events %q: empty=%v err=%v", data, empty, err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// A directory produces a read error even when tests run as root.
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+}
+
+// A previously installed Sysbox or regex grant alone cannot run the helper.
+// Restricted sudoers.d traversal must not cause repeated installation offers.
+func TestCgroupSetup(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "membrane-cgroup")
+	grant := filepath.Join(dir, "membrane-1000")
+	if err := os.WriteFile(grant, nil, 0440); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err == nil {
+		t.Fatal("accepted a grant without the helper")
+	}
+	if err := os.WriteFile(helper, nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err == nil {
+		t.Fatal("accepted missing grant")
+	}
+	if os.Geteuid() != 0 {
+		private := filepath.Join(dir, "sudoers.d")
+		if err := os.Mkdir(private, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(private, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkCgroupSetup(helper, filepath.Join(private, "grant")); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

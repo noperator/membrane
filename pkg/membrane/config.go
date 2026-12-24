@@ -9,7 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,15 +17,15 @@ import (
 )
 
 type config struct {
-	DNSResolver  string           `yaml:"dns_resolver"`
-	SSLInsecure  bool             `yaml:"ssl_insecure"`
-	Sealed       []string         `yaml:"sealed"`
-	Readonly     []string         `yaml:"readonly"`
-	Mounts       []directoryMount `yaml:"mounts"`
-	ArchivePaths []string         `yaml:"archive_paths"`
-	Args         []string         `yaml:"args"`
-	Allow        []NetworkRule    `yaml:"allow"`
-	Deny         []NetworkRule    `yaml:"deny"`
+	DNSResolver string           `yaml:"dns_resolver"`
+	SSLInsecure bool             `yaml:"ssl_insecure"`
+	Sealed      []string         `yaml:"sealed"`
+	Readonly    []string         `yaml:"readonly"`
+	Mounts      []directoryMount `yaml:"mounts"`
+	Persist     []string         `yaml:"persist"`
+	Args        []string         `yaml:"args"`
+	Allow       []NetworkRule    `yaml:"allow"`
+	Deny        []NetworkRule    `yaml:"deny"`
 }
 
 type directoryMount struct {
@@ -257,8 +257,7 @@ func ParseAllowEntry(raw string) (NetworkRule, error) {
 }
 
 // loadConfig loads and merges local (~/.membrane/config.yaml) and workspace
-// (.membrane.yaml) configs. Trusted workspace lists are appended to local lists,
-// except archive_paths: a present list replaces the inherited selection.
+// (.membrane.yaml) configs. Trusted workspace lists are appended to local lists.
 // When skipGlobal is true, only the global config is skipped; trust still applies.
 func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 	home, err := os.UserHomeDir()
@@ -311,15 +310,10 @@ func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 			base.Args = append(base.Args, workspace.Args...)
 			base.Allow = append(base.Allow, workspace.Allow...)
 			base.Deny = append(base.Deny, workspace.Deny...)
-			if workspace.ArchivePaths != nil {
-				base.ArchivePaths = workspace.ArchivePaths
-			}
+			base.Persist = append(base.Persist, workspace.Persist...)
 		}
 	}
 
-	if base.ArchivePaths == nil {
-		base.ArchivePaths = []string{"/home/agent"}
-	}
 	expandArgs(base.Args)
 	return &base, nil
 }
@@ -343,45 +337,24 @@ func parseConfig(filename string, data []byte) (*config, error) {
 	// Validate denies separately so existing allow parsing stays unchanged.
 	// Mount nodes preserve key presence and distinguish strings from nulls.
 	var entries struct {
-		Deny         []*NetworkRule         `yaml:"deny"`
-		Mounts       []map[string]yaml.Node `yaml:"mounts"`
-		ArchivePaths yaml.Node              `yaml:"archive_paths"`
+		Deny    []*NetworkRule         `yaml:"deny"`
+		Mounts  []map[string]yaml.Node `yaml:"mounts"`
+		Persist yaml.Node              `yaml:"persist"`
 	}
 	if err := yaml.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", filename, err)
 	}
-	if node := entries.ArchivePaths; node.Kind != 0 {
+	if node := entries.Persist; node.Kind != 0 {
 		if node.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("parse %s: archive_paths must be a list (use [] to disable collection)", filename)
+			return nil, fmt.Errorf("parse %s: persist must be a list", filename)
 		}
 		for i, value := range node.Content {
 			name := value.Value
-			if value.ShortTag() != "!!str" || !path.IsAbs(name) || strings.ContainsRune(name, 0) {
-				return nil, fmt.Errorf("parse %s: archive_paths[%d] must be a literal absolute path without NUL bytes", filename, i)
+			if value.ShortTag() != "!!str" || !path.IsAbs(name) || strings.ContainsAny(name, "\x00\r\n") ||
+				slices.Contains(strings.Split(name, "/"), "..") || path.Clean(name) == "/" || strings.HasSuffix(name, "/.") {
+				return nil, fmt.Errorf("parse %s: invalid absolute persist path at index %d: %q", filename, i, name)
 			}
-			// Cleaning '..' could hide a symlink ancestor that collection must not
-			// traverse. Require an unambiguous selection before any workload starts.
-			for _, component := range strings.Split(name, "/") {
-				if component == ".." {
-					return nil, fmt.Errorf("parse %s: archive_paths[%d] must not contain '..'", filename, i)
-				}
-			}
-			cfg.ArchivePaths[i] = path.Clean(name)
 		}
-		// Parents precede descendants. Drop duplicates and covered selections so
-		// each private object is collected only once, with component boundaries.
-		sort.Strings(cfg.ArchivePaths)
-		selections := cfg.ArchivePaths[:0]
-	selection:
-		for _, name := range cfg.ArchivePaths {
-			for _, parent := range selections {
-				if name == parent || strings.HasPrefix(name, strings.TrimSuffix(parent, "/")+"/") {
-					continue selection
-				}
-			}
-			selections = append(selections, name)
-		}
-		cfg.ArchivePaths = selections
 	}
 	for i, entry := range entries.Mounts {
 		_, hasPath := entry["path"]

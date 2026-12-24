@@ -45,14 +45,14 @@ func Reset(components string) error {
 
 	fmt.Fprintf(os.Stderr, "This will remove:\n")
 	if doC {
-		fmt.Fprintf(os.Stderr, "  c - all running and stopped membrane containers (without collecting archives)\n")
+		fmt.Fprintf(os.Stderr, "  c - all running and stopped membrane containers\n")
 	}
 	if doI {
 		fmt.Fprintf(os.Stderr, "  i - the membrane Docker images\n")
 	}
 	if doD {
 		fmt.Fprintf(os.Stderr, "  d - all of ~/.membrane, including configuration, trust decisions, agent-root\n")
-		fmt.Fprintf(os.Stderr, "      templates/credentials, session archives/partials/logs, source and legacy files\n")
+		fmt.Fprintf(os.Stderr, "      templates/credentials, session artifacts/logs, source and legacy files\n")
 	}
 	fmt.Fprintf(os.Stderr, "\nWorkspace .membrane.yaml files are not affected.\n\nContinue? [y/N] ")
 
@@ -65,8 +65,7 @@ func Reset(components string) error {
 
 	if doC {
 		for _, img := range []string{agentImageName, handlerImageName} {
-			// Exited sources now survive until owned cleanup; reset must include
-			// those left behind by an interrupted CLI as well as live containers.
+			// Include stopped containers left behind by an interrupted CLI.
 			out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "ancestor="+img).Output()
 			if err != nil {
 				return fmt.Errorf("list containers: %w", err)
@@ -89,7 +88,7 @@ func Reset(components string) error {
 		if err != nil {
 			return fmt.Errorf("get home dir: %w", err)
 		}
-		if err := os.RemoveAll(filepath.Join(home, ".membrane")); err != nil {
+		if err := removePrivateTree(filepath.Join(home, ".membrane")); err != nil {
 			return fmt.Errorf("remove ~/.membrane: %w", err)
 		}
 	}
@@ -167,15 +166,43 @@ func remoteCommit() (string, error) {
 
 // update does a git pull in repoDir.
 func update(repoDir string) error {
+	// Record the rebuild outside the checkout before pulling. Setup can be
+	// interrupted after Git advances while both old Docker tags still exist.
+	pending := repoDir + ".rebuild"
+	mkdirErr := os.Mkdir(pending, 0700)
+	if mkdirErr != nil && !os.IsExist(mkdirErr) {
+		return mkdirErr
+	}
 	cmd := exec.Command("git", "-C", repoDir, "pull", "--ff-only")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	err := cmd.Run()
+	if err != nil && mkdirErr == nil {
+		_ = os.Remove(pending)
+	}
+	return err
 }
 
-// ensureImages checks if both membrane Docker images exist locally.
-// Builds any that are missing from repoDir.
+// ensureImages finishes pending updates, otherwise building only missing images.
 func ensureImages(repoDir string) error {
+	pending := repoDir + ".rebuild"
+	info, err := os.Lstat(pending)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && !info.IsDir() {
+		return fmt.Errorf("expected rebuild marker directory at %s", pending)
+	}
+	if err == nil && onMain(repoDir) {
+		if err := buildImages(repoDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: image rebuild failed, will retry: %v\n", err)
+		} else if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
+			return err
+		} else {
+			return nil
+		}
+	}
+
 	candidates := []struct{ name, context string }{
 		{agentImageName, "docker/agent"},
 		{handlerImageName, "docker/handler"},

@@ -50,7 +50,7 @@ On first run, Membrane checks that its host prerequisites are present and health
 
 On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abiosoft/colima) VM with [Sysbox](https://github.com/nestybox/sysbox) installed. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh), which installs the host tools, creates/configures the dedicated VM, activates BPF LSM in its Linux kernel, installs Sysbox, and makes its backing services persistent across VM restarts. The dedicated Colima profile keeps Membrane's containers and images isolated from your existing Docker setup.
 
-On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
+On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. On affected hosts, setup authorizes Sysbox FUSE mounts through the local `fusermount3` AppArmor override. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
 
 </details>
 
@@ -126,7 +126,7 @@ If you've made local edits and an update is available, Membrane will back up `~/
 
 #### Reset
 
-`membrane --reset` will remove running and stopped Membrane containers, its Docker images, and **all** of `~/.membrane/` (including configuration, trust decisions, logs, archives, etc.). You can also reset individual components:
+`membrane --reset` will remove running and stopped Membrane containers, its Docker images, and **all** of `~/.membrane/` (including configuration, trust decisions, logs, and session artifacts). You can also reset individual components:
 
 ```bash
 membrane --reset=cid   # all, including retained records and the template
@@ -228,8 +228,8 @@ exec  ls: ls -lh blog.html
 
 Configuration is YAML and works at two levels:
 
-- **Global** (`~/.membrane/config.yaml`): Applies to every workspace. Written from the default template on first run. Edit this to set your additional mounts, baseline allow and deny lists, sealed patterns, and readonly patterns. `--no-global-config` skips this entire global configuration and otherwise relies on a local workspace configuration.
-- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists are appended to global lists; workspace scalars retain their existing behavior and do not override global scalars. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
+- **Global** (`~/.membrane/config.yaml`): Applies to every workspace. Written from the default template on first run. Edit this to set your additional mounts, persistence, baseline allow and deny lists, sealed patterns, and readonly patterns. `--no-global-config` skips this entire global configuration and otherwise relies on a local workspace configuration.
+- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. A nonempty workspace `dns_resolver` overrides the global value. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
 
 ```yaml
 # `mounts` selects additional existing directories at canonical host paths. The
@@ -246,10 +246,13 @@ mounts:
     mode: ro
   - path: ../shared-library
 
-# `archive_paths` lists agent directories that should be saved at shutdown to
-# sessions/<id>/artifacts.tar.gz. Mounts are excluded.
-archive_paths:
-  - /home/agent
+# `persist` mirrors absolute paths under ~/.membrane/sessions/<id>/artifacts/.
+# Directories end with a slash. Other paths are regular files.
+persist:
+  - /home/agent/.claude/
+  - /home/agent/.codex/
+  - /home/agent/.kimi-code/
+  - /home/agent/.pi/
 
 # `sealed` paths remain visible (e.g., `stat` still works), but file contents
 # cannot be read or modified.
@@ -357,10 +360,6 @@ args:
 ```
 
 See [`config.yaml`](config.yaml) for the full default allow list.
-
-### Troubleshooting
-
-- **Connections fail silently when `br_netfilter` kernel module is loaded on the host.** Bridge traffic gets routed through iptables and dropped by Docker's `DOCKER-ISOLATION-STAGE-1` chain. Membrane tries to work around it by injecting a `DOCKER-USER` rule (requires `sudo`); if that fails, upgrade Docker to 27.3.1+ and reboot to unload the module cleanly.
 
 ## Back matter
 
