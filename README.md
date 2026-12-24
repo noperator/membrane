@@ -361,10 +361,6 @@ args:
 
 See [`config.yaml`](config.yaml) for the full default allow list.
 
-### Troubleshooting
-
-- **Connections fail silently when `br_netfilter` kernel module is loaded on the host.** Bridge traffic gets routed through iptables and dropped by Docker's `DOCKER-ISOLATION-STAGE-1` chain. Membrane tries to work around it by injecting a `DOCKER-USER` rule (requires `sudo`); if that fails, upgrade Docker to 27.3.1+ and reboot to unload the module cleanly.
-
 ## Back matter
 
 ### See also

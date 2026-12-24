@@ -182,56 +182,6 @@ func newSession(membraneDir string) (sessionNames, error) {
 	return s, nil
 }
 
-// brNetfilterLoaded reports whether the br_netfilter kernel module is
-// currently loaded. When loaded, bridge traffic passes through the host's
-// iptables FORWARD chain, which can cause DOCKER-ISOLATION-STAGE-1 to drop
-// membrane's proxied traffic. See injectDockerUserRule.
-func brNetfilterLoaded() bool {
-	data, err := os.ReadFile("/proc/modules")
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "br_netfilter ") {
-			return true
-		}
-	}
-	return false
-}
-
-// injectDockerUserRule inserts an iptables rule into DOCKER-USER that allows
-// forwarded traffic from the membrane internal bridge. This is necessary when
-// br_netfilter is loaded on the host (Docker versions prior to 27.3.1 loaded
-// it automatically), which causes DOCKER-ISOLATION-STAGE-1 to drop packets
-// from --internal networks destined for external IPs — silently breaking
-// membrane's transparent proxy. DOCKER-USER is evaluated before
-// DOCKER-ISOLATION-STAGE-1, so an ACCEPT here prevents the DROP from firing.
-//
-// Returns ("", nil) if sudo is not available — non-fatal.
-func injectDockerUserRule(internalNetworkID string) (string, error) {
-	if len(internalNetworkID) < 12 {
-		return "", fmt.Errorf("unexpected network ID %q", internalNetworkID)
-	}
-	bridge := "br-" + internalNetworkID[:12]
-	if _, err := exec.LookPath("sudo"); err != nil {
-		return "", nil
-	}
-	if err := exec.Command("sudo", "iptables", "--wait", "-I", "DOCKER-USER",
-		"-i", bridge, "-j", "ACCEPT").Run(); err != nil {
-		return "", fmt.Errorf("inject DOCKER-USER rule: %w", err)
-	}
-	return bridge, nil
-}
-
-func removeDockerUserRule(bridge string) {
-	if bridge == "" {
-		return
-	}
-	// Ignore errors — rule may already be gone if Docker restarted
-	_ = exec.Command("sudo", "iptables", "--wait", "-D", "DOCKER-USER",
-		"-i", bridge, "-j", "ACCEPT").Run()
-}
-
 // startSession creates per-session networks, starts the handler container,
 // waits for it to signal ready, and returns a cleanup func and the handler's
 // IP on the internal network.
@@ -276,27 +226,10 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			s.externalNetwork, out, err)
 	}
 
-	out, err := exec.CommandContext(ctx, "docker", "network", "create",
-		"--internal", s.internalNetwork).CombinedOutput()
-	if err != nil {
+	if out, err := exec.CommandContext(ctx, "docker", "network", "create",
+		"--internal", s.internalNetwork).CombinedOutput(); err != nil {
 		return cleanup, "", fmt.Errorf("create network %s: %s: %w",
 			s.internalNetwork, out, err)
-	}
-	networkID := strings.TrimSpace(string(out))
-
-	var bridge string
-	if brNetfilterLoaded() {
-		fmt.Fprintf(os.Stderr, "membrane: br_netfilter detected; requesting sudo to add iptables rule for transparent proxy\n")
-		bridge, err = injectDockerUserRule(networkID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: could not inject DOCKER-USER rule: %v\n", err)
-		}
-	}
-	origCleanup := cleanup
-	cleanup = func() error {
-		err := origCleanup()
-		removeDockerUserRule(bridge)
-		return err
 	}
 
 	networkRulesFile, err := writeNetworkRulesFile(s.runtimeDir, cfg.Allow, cfg.Deny)
@@ -426,7 +359,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 		time.Sleep(time.Second)
 	}
 
-	out, err = exec.Command("docker", "inspect", "-f",
+	out, err := exec.Command("docker", "inspect", "-f",
 		fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}",
 			s.internalNetwork),
 		s.handlerContainer).Output()

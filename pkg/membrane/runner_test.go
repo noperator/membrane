@@ -200,7 +200,6 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 			t.Setenv("TEST_CGROUP", filepath.Join(dir, "cgroup"))
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			hostFixtureCommand(t, dir, "sudo", `
-[ "$1" != iptables ] || exit 0
 [ "$1" != -- ] || shift
 exec "$@"`)
 			hostFixtureCommand(t, dir, "mkdir", `
@@ -218,7 +217,6 @@ exec /bin/sh -seu -- "$TEST_CGROUP"`)
 echo "docker $*" >> "$TEST_ROOT/calls"
 case "$1 $2" in
   'info --format') echo '2 cgroupfs' ;;
-  'network create') echo abcdef0123456789 ;;
   'run -d') printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;

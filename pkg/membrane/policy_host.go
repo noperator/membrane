@@ -18,8 +18,7 @@ func dockerHostCommand(ctx context.Context, args ...string) *exec.Cmd {
 	if os.Geteuid() == 0 {
 		return exec.CommandContext(ctx, args[0], args[1:]...)
 	}
-	// Like dependency installation and the DOCKER-USER rule, let sudo use the
-	// controlling terminal for authentication. Stdin may carry a host script.
+	// Let sudo authenticate via the controlling terminal. Stdin may carry a host script.
 	return exec.CommandContext(ctx, "sudo", append([]string{"--"}, args...)...)
 }
 
