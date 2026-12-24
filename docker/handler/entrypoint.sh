@@ -338,6 +338,6 @@ fi
 # Signal ready only after every requested service is ready and alive.
 check_children
 # A nonempty marker confirms the active LSM list was checked for policy sessions.
-printf %s "${lsms:-}" > /tmp/handler-ready
+printf %s "${lsms:-}" >/tmp/handler-ready
 echo "Handler ready."
 wait_for_critical_exit

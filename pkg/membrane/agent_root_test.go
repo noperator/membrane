@@ -284,7 +284,11 @@ func TestPersistenceStaging(t *testing.T) {
 		t.Fatalf("wrong binds: %v", mounts)
 	}
 	dst := mounts[0].source
-	t.Cleanup(func() { os.Chmod(dst, 0700) })
+	t.Cleanup(func() {
+		if err := os.Chmod(dst, 0700); err != nil {
+			t.Error(err)
+		}
+	})
 	after, err := os.Stat(dst)
 	if err != nil || !os.SameFile(before, after) || after.Mode().Perm() != 0500 {
 		t.Fatalf("seed directory copied or modes changed: %v %v", after, err)

@@ -65,7 +65,7 @@ After=sysbox.service'
 install_cgroup_sudoers() (
     [[ "${MEMBRANE_COLIMA:-0}" != 1 ]] || return 0
     local uid=$UID login=()
-    if (( uid == 0 )); then
+    if ((uid == 0)); then
         uid=${SUDO_UID:-0}
         [[ "$uid" =~ ^[0-9]+$ ]] || error "Invalid SUDO_UID."
         [[ "$uid" != 0 ]] || return 0
@@ -73,17 +73,18 @@ install_cgroup_sudoers() (
     fi
     local version
     version=$(LC_ALL=C /usr/bin/sudo -V)
-    [[ "$version" =~ ^Sudo\ version\ ([0-9.]+) ]] &&
-        dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.9.10 ||
+    if [[ ! "$version" =~ ^Sudo\ version\ ([0-9.]+) ]] ||
+        ! dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.9.10; then
         error "Membrane requires sudo 1.9.10 or newer with sudoers argument regex support."
+    fi
 
     local dest=/etc/sudoers.d/membrane-$uid marker="# Managed by Membrane for UID $uid"
     local tmp cleanup=() stem="membraneu${uid}s[0123456789abcdef]{16}" name published=0
     sudo visudo -c -q || error "Fix the existing sudoers configuration before installing Membrane."
     tmp=$(sudo mktemp "/etc/sudoers.d/.membrane-$uid.XXXXXXXX")
     trap '
-        if (( ${#cleanup[@]} )); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
-        if (( published )); then
+        if ((${#cleanup[@]})); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
+        if [[ $published == 1 ]]; then
             if sudo test -e "$tmp.old"; then sudo mv -fT "$tmp.old" "$dest"; else sudo rm -f "$dest"; fi
             warn "Cgroup authorization failed. Check sudoers include order and local policy."
         fi

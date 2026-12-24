@@ -30,7 +30,7 @@ update-ca-certificates >/dev/null 2>&1
 # the primary group can make usermod walk the home. Keep live mounts outside
 # its root and reuse an existing group when the requested GID is taken.
 if [[ $MEMBRANE_AGENT_ID && $MEMBRANE_AGENT_ID != 1000:1000 ]]; then
-    IFS=: read -r uid gid <<< "$MEMBRANE_AGENT_ID"
+    IFS=: read -r uid gid <<<"$MEMBRANE_AGENT_ID"
     accounts=/usr/local/share/membrane/accounts
     if ! getent group "$gid" >/dev/null; then
         groupmod -R "$accounts" -g "$gid" agent
@@ -44,7 +44,7 @@ if [[ $MEMBRANE_AGENT_ID && $MEMBRANE_AGENT_ID != 1000:1000 ]]; then
     while read -r _ _ _ _ target _; do
         mounted["$target"]=1
     done </proc/self/mountinfo
-    if [[ ! ${mounted[/home]} && ! ${mounted[/home/agent]} ]]; then
+    if [[ ! ${mounted["/home"]} && ! ${mounted["/home/agent"]} ]]; then
         private=(/home/agent)
         for file in /home/agent/{.bashrc,.profile,.bash_logout}; do
             if [[ ! ${mounted[$file]} && -e $file ]]; then

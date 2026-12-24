@@ -106,8 +106,11 @@ esac`)
 				private := filepath.Join(dir, ".membrane/sessions/old/artifacts/home/agent")
 				outside := filepath.Join(dir, "workspace")
 				t.Cleanup(func() {
-					os.Chmod(outside, 0700)
-					os.Chmod(private, 0700)
+					for _, path := range []string{outside, private} {
+						if err := os.Chmod(path, 0700); err != nil && !os.IsNotExist(err) {
+							t.Error(err)
+						}
+					}
 				})
 				if err := os.Symlink(outside, filepath.Join(private, "link")); err != nil {
 					t.Fatal(err)
