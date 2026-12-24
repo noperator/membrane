@@ -315,6 +315,78 @@ install_cgroup_sudoers
         subprocess.run([helper, "cgroupfs", "kill", sid], env=env, check=True)
         self.assertEqual((path / "cgroup.kill").read_text(), "1\n")
 
+    def test_sysbox_apparmor(self):
+        # A package upgrade or repeated setup must preserve local policy, even
+        # when the parser rejects the new profile. Never load real kernel policy.
+        script = self.root / "install-linux.sh"
+        script.write_text((SCRIPTS / script.name).read_text()
+                          .replace("/etc/apparmor.d", str(self.root))
+                          .replace("/sys/module/apparmor/parameters/enabled", str(self.root / "enabled"))
+                          .replace("/sys/kernel/security/apparmor/profiles", str(self.root / "profiles")))
+        profile = self.root / "fusermount3"
+        override = self.root / "local/fusermount3"
+        override.parent.mkdir()
+        reloads = self.root / "reloads"
+        commands = r'''
+source "$1"
+sudo() {
+    case "$1" in
+        apparmor_parser)
+            [[ $3 == -K && $4 == "$SETUP_FIXTURE/fusermount3" ]] || exit 99
+            if [[ $2 == -p ]]; then
+                cat "$4"
+                if [[ -f $SETUP_FIXTURE/local/fusermount3 ]]; then cat "$SETUP_FIXTURE/local/fusermount3"; fi
+            else
+                echo "$2" >> "$SETUP_FIXTURE/reloads"
+                [[ -z $FAIL ]]
+            fi ;;
+        cat|cp|mktemp|ln|mv|rm|chmod|tee) command -p "$@" ;;
+        *) exit 99 ;;
+    esac
+}
+configure_sysbox_apparmor
+'''
+        def install(fail="", colima="0"):
+            result = subprocess.run(["bash", "-c", commands, "bash", script], capture_output=True, text=True,
+                                    env=dict(self.env, FAIL=fail, MEMBRANE_COLIMA=colima))
+            self.assertEqual(result.returncode == 0, not fail, result.stderr)
+
+        enabled = self.root / "enabled"
+        enabled.write_text("Y\n")
+        (self.root / "profiles").write_text("fusermount3 (enforce)\n")
+        install()  # No packaged profile.
+        parent = "  include if exists <local/fusermount3>\n"
+        profile.write_text(parent)
+        install(colima="1")
+        enabled.write_text("N\n")
+        install()
+        enabled.unlink()
+        install()
+        self.assertFalse(override.exists() or reloads.exists())
+        enabled.write_text("Y\n")
+        profile.write_text("# no local include\n")
+        install(fail="1")
+        profile.write_text("mount fstype=@{fuse_types} options=(nosuid,nodev,rw) -> /var/lib/sysboxfs/**/,\n"
+                           "umount /var/lib/sysboxfs/**/,\n")
+        install()
+        self.assertFalse(override.exists() or reloads.exists())
+        profile.write_text(parent)
+        install(fail="1")
+        self.assertFalse(override.exists())
+        admin = "# local rules\n/opt/example r,\n"
+        override.write_text(admin)
+        override.chmod(0o640)
+        install(fail="1")
+        self.assertEqual(override.read_text(), admin)
+        install()
+        install()
+        self.assertEqual(profile.read_text(), parent)
+        self.assertEqual(override.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(override.read_text(), admin + "\n# Membrane: Sysbox FUSE mounts\n"
+                         "mount fstype=fuse options=(rw,nosuid,nodev) sysboxfs -> /var/lib/sysboxfs/*/,\n"
+                         "umount /var/lib/sysboxfs/*/,\n")
+        self.assertEqual(reloads.read_text().splitlines(), ["-r"] * 3)
+
     def test_sysbox_enablement_and_repeated_setup(self):
         units = ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service")
         state = {"units": dict.fromkeys(units, "disabled")}

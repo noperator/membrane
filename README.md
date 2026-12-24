@@ -50,7 +50,7 @@ On first run, Membrane checks that its host prerequisites are present and health
 
 On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abiosoft/colima) VM with [Sysbox](https://github.com/nestybox/sysbox) installed. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh), which installs the host tools, creates/configures the dedicated VM, activates BPF LSM in its Linux kernel, installs Sysbox, and makes its backing services persistent across VM restarts. The dedicated Colima profile keeps Membrane's containers and images isolated from your existing Docker setup.
 
-On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
+On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. On affected hosts, setup authorizes Sysbox FUSE mounts through the local `fusermount3` AppArmor override. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
 
 </details>
 

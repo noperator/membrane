@@ -22,6 +22,50 @@ error() {
     exit 1
 }
 
+# Sysbox 0.7.1 needs FUSE mounts outside Ubuntu's default fusermount3
+# destinations. See https://github.com/nestybox/sysbox/issues/947.
+configure_sysbox_apparmor() (
+    local profile=/etc/apparmor.d/fusermount3 override=/etc/apparmor.d/local/fusermount3
+    [[ ${MEMBRANE_COLIMA:-0} != 1 && -f $profile && -r /sys/module/apparmor/parameters/enabled ]] || return 0
+    grep -qx Y /sys/module/apparmor/parameters/enabled || return 0
+    local profiles
+    profiles=$(sudo cat /sys/kernel/security/apparmor/profiles) || error "Cannot check loaded AppArmor profiles. Check securityfs."
+    grep -Fxq 'fusermount3 (enforce)' <<<"$profiles" || return 0
+
+    local mount='mount fstype=fuse options=(rw,nosuid,nodev) sysboxfs -> /var/lib/sysboxfs/*/,'
+    local umount='umount /var/lib/sysboxfs/*/,'
+    local rules missing=() tmp
+    rules=$(sudo apparmor_parser -p -K "$profile" | sed 's/^[[:space:]]*//; s/[[:space:]]*#.*//; s/[[:space:]]*$//') ||
+        error "Cannot inspect $profile. Check apparmor_parser and the local policy."
+    # Also recognize the broader rules suggested in the upstream issue.
+    grep -Fxq -e "$mount" -e 'mount fstype=@{fuse_types} options=(nosuid,nodev,rw) -> /var/lib/sysboxfs/**/,' <<<"$rules" || missing+=("$mount")
+    grep -Fxq -e "$umount" -e 'umount /var/lib/sysboxfs/**/,' <<<"$rules" || missing+=("$umount")
+    ((${#missing[@]})) || return 0
+
+    grep -Eq '^[[:space:]]*#?include[[:space:]]+(if exists )?<local/fusermount3>' "$profile" ||
+        error "No local/fusermount3 include in $profile. Configure Sysbox FUSE access manually."
+    [[ -d ${override%/*} && -x ${override%/*} && ! -L ${override%/*} && ! -L $override ]] ||
+        error "Expected a regular local override under /etc/apparmor.d/local. Inspect $override."
+    tmp=$(sudo mktemp "$override.XXXXXXXX")
+    trap 'sudo rm -f "$tmp"' EXIT
+    if [[ -e $override ]]; then
+        [[ -f $override ]] || error "Expected a regular file at $override."
+        sudo cp -p "$override" "$tmp"
+    else
+        sudo chmod 0644 "$tmp"
+    fi
+    printf '%s\n' '' '# Membrane: Sysbox FUSE mounts' "${missing[@]}" | sudo tee -a "$tmp" >/dev/null
+    if [[ -e $override ]]; then sudo ln "$override" "$tmp.old"; fi
+    sudo mv -T "$tmp" "$override"
+    # The parser validates the entire profile before replacing it in the kernel.
+    if ! sudo apparmor_parser -r -K "$profile"; then
+        if [[ -e $tmp.old ]]; then sudo mv -T "$tmp.old" "$override"; else sudo rm -f "$override"; fi
+        error "Failed to load $profile. Restored the previous local configuration."
+    fi
+    sudo rm -f "$tmp.old"
+    info "Authorized Sysbox FUSE mounts in $override."
+)
+
 enable_sysbox() {
     # Sysbox CE 0.7.1 supplies these three enableable units. The wrapper binds
     # both components and is WantedBy=multi-user.target; components are
@@ -246,6 +290,7 @@ fi
 # An already installed Sysbox still needs its services after a VM restart.
 enable_sysbox
 configure_colima_sysbox
+configure_sysbox_apparmor
 runtime_registered "sysbox-runc" || error "Sysbox services are active but sysbox-runc is not registered with Docker."
 info "Running smoke tests..."
 
