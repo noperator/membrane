@@ -45,14 +45,14 @@ func Reset(components string) error {
 
 	fmt.Fprintf(os.Stderr, "This will remove:\n")
 	if doC {
-		fmt.Fprintf(os.Stderr, "  c - all running and stopped membrane containers (without collecting archives)\n")
+		fmt.Fprintf(os.Stderr, "  c - all running and stopped membrane containers\n")
 	}
 	if doI {
 		fmt.Fprintf(os.Stderr, "  i - the membrane Docker images\n")
 	}
 	if doD {
 		fmt.Fprintf(os.Stderr, "  d - all of ~/.membrane, including configuration, trust decisions, agent-root\n")
-		fmt.Fprintf(os.Stderr, "      templates/credentials, session archives/partials/logs, source and legacy files\n")
+		fmt.Fprintf(os.Stderr, "      templates/credentials, session artifacts/logs, source and legacy files\n")
 	}
 	fmt.Fprintf(os.Stderr, "\nWorkspace .membrane.yaml files are not affected.\n\nContinue? [y/N] ")
 
@@ -65,8 +65,7 @@ func Reset(components string) error {
 
 	if doC {
 		for _, img := range []string{agentImageName, handlerImageName} {
-			// Exited sources now survive until owned cleanup; reset must include
-			// those left behind by an interrupted CLI as well as live containers.
+			// Include stopped containers left behind by an interrupted CLI.
 			out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "ancestor="+img).Output()
 			if err != nil {
 				return fmt.Errorf("list containers: %w", err)
@@ -89,7 +88,7 @@ func Reset(components string) error {
 		if err != nil {
 			return fmt.Errorf("get home dir: %w", err)
 		}
-		if err := os.RemoveAll(filepath.Join(home, ".membrane")); err != nil {
+		if err := removePrivateTree(filepath.Join(home, ".membrane")); err != nil {
 			return fmt.Errorf("remove ~/.membrane: %w", err)
 		}
 	}

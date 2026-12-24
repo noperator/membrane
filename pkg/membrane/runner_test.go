@@ -4,191 +4,16 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
 	"errors"
 	"io"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
-
-func archiveStreamFixture(t *testing.T, dir string) {
-	t.Helper()
-	f, err := os.Create(filepath.Join(dir, "stream.tar"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tw := tar.NewWriter(f)
-	const size = 256 * 1024
-	err = tw.WriteHeader(&tar.Header{Name: "home/agent/private", Mode: 0600, Size: size})
-	if err == nil {
-		_, err = io.CopyN(tw, rand.Reader, size)
-	}
-	if err := errors.Join(err, tw.Close(), f.Close()); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Collection has its own outcome: a failed producer must leave only a partial
-// file, fail an otherwise successful command, and preserve an existing workload
-// exit code. Exercise the lifecycle rather than only testing tar filtering.
-func TestAgentArchiveOutcome(t *testing.T) {
-	for _, test := range []struct {
-		workloadExit int
-		completeTar  bool
-	}{{0, false}, {37, false}, {0, true}, {37, true}} {
-		t.Run(strconv.Itoa(test.workloadExit)+"/complete-tar="+strconv.FormatBool(test.completeTar), func(t *testing.T) {
-			dir := t.TempDir()
-			archiveStreamFixture(t, dir)
-			t.Setenv("TEST_ROOT", dir)
-			t.Setenv("WORKLOAD_EXIT", strconv.Itoa(test.workloadExit))
-			t.Setenv("COMPLETE_TAR", strconv.FormatBool(test.completeTar))
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			hostFixtureCommand(t, dir, "docker", `
-case "$1" in
-  start) exit "$WORKLOAD_EXIT" ;;
-  wait) exec sleep 30 ;;
-  stop) touch "$TEST_ROOT/stopped" ;;
-  inspect)
-    if [ "$2" = '-f' ]; then echo true
-    else echo '[{"Id":"source","State":{"Status":"exited"}}]'; fi ;;
-  export)
-    test -f "$TEST_ROOT/stopped" || exit 91
-    if [ "$COMPLETE_TAR" = true ]; then cat "$TEST_ROOT/stream.tar"; else printf 'broken stream'; fi
-    echo 'producer fixture failed' >&2
-    exit 7 ;;
-  *) exit 92 ;;
-esac`)
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			s := sessionNames{dir: dir, agentContainer: "source", handlerContainer: "handler", archivePaths: []string{"/home/agent"}}
-			err := runAgent(ctx, s, []string{"start"})
-			if err == nil || !strings.Contains(err.Error(), "producer fixture failed") {
-				t.Fatalf("lost collection failure: %v", err)
-			}
-			var exitErr *ExitError
-			if test.workloadExit != 0 && (!errors.As(err, &exitErr) || exitErr.Code != test.workloadExit) {
-				t.Fatalf("lost workload exit status: %v", err)
-			}
-			if _, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz")); !os.IsNotExist(err) {
-				t.Fatalf("published failed export: %v", err)
-			}
-			info, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz.partial"))
-			if err != nil || info.Mode().Perm() != 0600 {
-				t.Fatalf("missing private partial: %v (%v)", info, err)
-			}
-		})
-	}
-}
-
-// Cancellation must interrupt a blocked export producer after stopping writers,
-// retain the partial result, and return control to the caller's resource cleanup.
-func TestArchiveCancellation(t *testing.T) {
-	dir := t.TempDir()
-	archiveStreamFixture(t, dir)
-	t.Setenv("TEST_ROOT", dir)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	hostFixtureCommand(t, dir, "docker", `
-case "$1" in
-  inspect) echo '[{"Id":"source","State":{"Status":"exited"}}]' ;;
-  stop) touch "$TEST_ROOT/stopped" ;;
-  export) cat "$TEST_ROOT/stream.tar"; touch "$TEST_ROOT/exporting"; exec sleep 30 ;;
-  *) exit 92 ;;
-esac`)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- archiveAgent(ctx, sessionNames{dir: dir, agentContainer: "source", archivePaths: []string{"/home/agent"}}, nil)
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "exporting")); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("collector never started export")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// Even after tar EOF, a blocked producer must remain cancellable. Selected
-	// bytes must already be on disk instead of waiting in a whole-stream buffer.
-	info, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz.partial"))
-	if err != nil || info.Size() < 65536 {
-		t.Fatalf("archive did not stream before producer exit: %v (%v)", info, err)
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("lost cancellation: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("export producer did not stop")
-	}
-	for _, name := range []string{"stopped", "artifacts.tar.gz.partial"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-			t.Fatalf("missing %s: %v", name, err)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz")); !os.IsNotExist(err) {
-		t.Fatalf("published interrupted export: %v", err)
-	}
-}
-
-// A real file-write error must cancel export and keep only the partial. Limit
-// just a subprocess's file size so this works without filling any real disk or
-// adding a production writer-injection interface solely for tests.
-func TestArchiveWriteFailure(t *testing.T) {
-	if dir := os.Getenv("MEMBRANE_ARCHIVE_WRITE_FIXTURE"); dir != "" {
-		signal.Ignore(syscall.SIGXFSZ)
-		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &syscall.Rlimit{Cur: 65536, Max: 65536}); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err := archiveAgent(ctx, sessionNames{dir: dir, agentContainer: "source", archivePaths: []string{"/home/agent"}}, nil)
-		if !errors.Is(err, syscall.EFBIG) || ctx.Err() != nil {
-			t.Fatalf("lost file-write failure or producer did not stop: %v (context %v)", err, ctx.Err())
-		}
-		return
-	}
-	dir := t.TempDir()
-	archiveStreamFixture(t, dir)
-	t.Setenv("TEST_ROOT", dir)
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	hostFixtureCommand(t, dir, "docker", `
-case "$1" in
-  inspect) echo '[{"Id":"source","State":{"Status":"exited"}}]' ;;
-  stop) exit 0 ;;
-  export) exec cat "$TEST_ROOT/stream.tar" ;;
-  *) exit 92 ;;
-esac`)
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	child := exec.Command(executable, "-test.run=^TestArchiveWriteFailure$", "-test.timeout=10s")
-	child.Env = append(os.Environ(), "MEMBRANE_ARCHIVE_WRITE_FIXTURE="+dir)
-	if out, err := child.CombinedOutput(); err != nil {
-		t.Fatalf("limited writer: %s (%v)", out, err)
-	}
-	info, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz.partial"))
-	if err != nil || info.Size() == 0 || info.Size() > 65536 || info.Mode().Perm() != 0600 {
-		t.Fatalf("missing private partial at failed write: %v (%v)", info, err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "artifacts.tar.gz")); !os.IsNotExist(err) {
-		t.Fatalf("published failed output: %v", err)
-	}
-}
 
 func TestAgentDockerArguments(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -210,7 +35,7 @@ func TestAgentDockerArguments(t *testing.T) {
 			t.Fatal(err)
 		}
 		mounts = append(mounts, directoryMount{Path: "/extra with spaces", Mode: "ro"})
-		args, err := buildAgentArgs(workspace, cfg, nil,
+		args, err := prepareAgent(context.Background(), workspace, cfg, nil,
 			sessionNames{cgroupParent: parent, directoryMounts: mounts}, "172.20.0.2", false)
 		if parent == "" {
 			if err == nil {
@@ -247,40 +72,6 @@ func TestAgentDockerArguments(t *testing.T) {
 		// a legacy home bind would also silently restore previous agent writes.
 		if strings.Contains(joined, ":/home/agent") || slices.Index(args, "--rm=false") < slices.Index(args, "--rm") {
 			t.Fatalf("private home or explicit removal was overridden: %v", args)
-		}
-	}
-}
-
-// A generated file below an explicit mount would mask the user's live file and
-// could make Docker create its mountpoint in host data. Cover supported flag
-// spellings, while leaving Docker's existing user-mount conflict rules intact.
-func TestAgentInstructionMountPrecedence(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	hostFixtureCommand(t, dir, "docker", `
-test "$1 $2 $3 $4" = 'inspect -f {{json .Mounts}} fixture' || exit 99
-echo '[{"Destination":"/home/agent"}]'`)
-	for _, args := range [][]string{
-		{"--mount", "type=bind,src=/source,dst=/home/agent"},
-		{"--mount=type=bind,src=/source,destination=/home/agent/.codex"},
-		{"--mount", "type=volume,src=codex,target=/home/agent/.codex/AGENTS.md"},
-		{"-v", "/source:/home/agent"},
-		{"-v/source:/home/agent"},
-		{"--volume=/source:/home/agent:ro"},
-		{"--tmpfs", "/home/agent:rw"},
-		{"--volumes-from=fixture:ro"},
-	} {
-		s := sessionNames{cgroupParent: "/test", agentFileMounts: []agentFileMount{
-			{"/generated-codex", "/home/agent/.codex/AGENTS.md"},
-			{"/generated-membrane", "/etc/membrane/AGENTS.md"},
-		}}
-		got, err := buildAgentArgs("/workspace", &config{Args: args}, nil, s, "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		joined := strings.Join(got, " ")
-		if strings.Contains(joined, "src=/generated-codex") || !strings.Contains(joined, "src=/generated-membrane") {
-			t.Errorf("incorrect implicit mount masking for %v: %v", args, got)
 		}
 	}
 }

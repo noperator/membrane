@@ -104,11 +104,11 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	if err != nil {
 		return err
 	}
-	// Retained logs stay in the session; only its disposable files are removed.
+	// Logs and artifacts stay in the session. Only runtime inputs are disposable.
 	// Register before container teardown so mounted inputs outlive the workload.
 	stagedRoot := filepath.Join(s.runtimeDir, "agent-root")
 	defer func() {
-		retErr = errors.Join(retErr, removePreparedAgentRoot(stagedRoot), os.RemoveAll(s.runtimeDir))
+		retErr = errors.Join(retErr, removePrivateTree(stagedRoot), os.RemoveAll(s.runtimeDir))
 	}()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
@@ -116,7 +116,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 	s.directoryMounts = mounts
-	s.archivePaths = cfg.ArchivePaths
 	s.policyRoots = make(map[int]string)
 	for _, entry := range policy {
 		s.policyRoots[entry.Root] = mounts[entry.Root].Path
@@ -236,7 +235,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return fmt.Errorf("start session: %w", err)
 	}
 
-	args, err := buildAgentArgs(workspaceDir, cfg, passthrough, s, gatewayIP, hasSysbox())
+	args, err := prepareAgent(ctx, workspaceDir, cfg, passthrough, s, gatewayIP, hasSysbox())
 	if err != nil {
 		return err
 	}

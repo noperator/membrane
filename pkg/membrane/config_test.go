@@ -72,8 +72,7 @@ func TestWriteDefaultFiles(t *testing.T) {
 	}
 }
 
-// Retained containers now include exited archive sources. Reset must select
-// them explicitly, preserve records for ci, and name the data d will destroy.
+// Reset must include stopped containers, preserve records for ci, and name the data d will destroy.
 // Only temporary files and fixture Docker commands are used, never real state.
 func TestResetRetainedState(t *testing.T) {
 	for _, component := range []string{"ci", "d", "", "decline"} {
@@ -91,7 +90,7 @@ case "$1" in
   *) exit 92 ;;
 esac`)
 			files := []string{"config.yaml", "trusted-workspaces.yaml", "agent-root/home/agent/.codex/auth.json",
-				"sessions/old/artifacts.tar.gz", "sessions/failed/artifacts.tar.gz.partial", "sessions/old/logs/trace.gz", "home/legacy"}
+				"sessions/old/artifacts/home/agent/secret", "sessions/old/logs/trace.gz", "home/legacy"}
 			for _, name := range append(files, "../workspace/.membrane.yaml") {
 				path := filepath.Join(dir, ".membrane", name)
 				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -99,6 +98,24 @@ esac`)
 				}
 				if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
 					t.Fatal(err)
+				}
+			}
+			// A read-only artifact can block reset. Its links must never grant
+			// reset permission to change directories outside Membrane.
+			if component == "d" {
+				private := filepath.Join(dir, ".membrane/sessions/old/artifacts/home/agent")
+				outside := filepath.Join(dir, "workspace")
+				t.Cleanup(func() {
+					os.Chmod(outside, 0700)
+					os.Chmod(private, 0700)
+				})
+				if err := os.Symlink(outside, filepath.Join(private, "link")); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range []string{private, outside} {
+					if err := os.Chmod(path, 0500); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			answer, err := os.CreateTemp(dir, "answer")
@@ -131,6 +148,11 @@ esac`)
 			if err := Reset(selection); err != nil {
 				t.Fatal(err)
 			}
+			if component == "d" {
+				if st, err := os.Stat(filepath.Join(dir, "workspace")); err != nil || st.Mode().Perm() != 0500 {
+					t.Fatalf("reset changed symlink target: %v %v", st, err)
+				}
+			}
 			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			if component == "ci" || component == "" {
 				if strings.Count(string(calls), "rm -f running\n") != 2 || strings.Count(string(calls), "rm -f stopped\n") != 2 || strings.Count(string(calls), "rmi membrane-") != 2 {
@@ -154,7 +176,7 @@ esac`)
 			}
 			if component != "ci" {
 				text, err := os.ReadFile(output.Name())
-				if err != nil || !strings.Contains(string(text), "templates/credentials") || !strings.Contains(string(text), "archives/partials/logs") {
+				if err != nil || !strings.Contains(string(text), "templates/credentials") || !strings.Contains(string(text), "artifacts/logs") {
 					t.Fatalf("confirmation omits retained data: %s (%v)", text, err)
 				}
 			}
@@ -270,10 +292,8 @@ func TestLoadConfigSealed(t *testing.T) {
 	}
 }
 
-// Archive selection must replace (including []) rather than append; otherwise
-// a workspace cannot narrow retained secrets or disable collection. Untrusted
-// workspace values must not change what is retained. Resolver cases guard
-// trusted overrides, empty inheritance, and operation without global config.
+// A trusted workspace can add retained paths. It must not disable global
+// entries, and skipping global configuration must not introduce defaults.
 func TestConfigPrecedence(t *testing.T) {
 	stdin, err := os.Open(os.DevNull)
 	if err != nil {
@@ -288,18 +308,16 @@ func TestConfigPrecedence(t *testing.T) {
 		want                    []string
 		wantResolver            string
 	}{
-		{"default", "", "", false, false, []string{"/home/agent"}, ""},
-		{"inherit", "archive_paths: [/etc/tool.conf]", "", false, false, []string{"/etc/tool.conf"}, ""},
-		{"replace", "archive_paths: [/home/agent]", "archive_paths: [/home/agent/.codex]", false, false, []string{"/home/agent/.codex"}, ""},
-		{"disable", "archive_paths: [/home/agent]", "archive_paths: []", false, false, []string{}, ""},
-		{"inherit-disabled", "archive_paths: []", "", false, false, []string{}, ""},
-		{"skip-global", "archive_paths: []", "", true, false, []string{"/home/agent"}, ""},
-		{"skip-global-replace", "archive_paths: [/etc/tool.conf]", "archive_paths: []", true, false, []string{}, ""},
-		{"untrusted", "archive_paths: [/etc/tool.conf]", "archive_paths: []", false, true, []string{"/etc/tool.conf"}, ""},
-		{"resolver-override", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", false, false, []string{"/home/agent"}, "192.168.1.1"},
-		{"resolver-inherit", "dns_resolver: 9.9.9.9", "dns_resolver: ''", false, false, []string{"/home/agent"}, "9.9.9.9"},
-		{"resolver-skip-global", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", true, false, []string{"/home/agent"}, "192.168.1.1"},
-		{"resolver-untrusted", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", false, true, []string{"/home/agent"}, "9.9.9.9"},
+		{"default", "", "", false, false, nil, ""},
+		{"append", "persist: [/a/]", "persist: [/b]", false, false, []string{"/a/", "/b"}, ""},
+		{"empty", "persist: [/a/]", "persist: []", false, false, []string{"/a/"}, ""},
+		{"skip-global", "persist: [/a/]", "", true, false, nil, ""},
+		{"skip-global-append", "persist: [/a/]", "persist: [/b]", true, false, []string{"/b"}, ""},
+		{"untrusted", "persist: [/a/]", "persist: [/b]", false, true, []string{"/a/"}, ""},
+		{"resolver-override", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", false, false, nil, "192.168.1.1"},
+		{"resolver-inherit", "dns_resolver: 9.9.9.9", "dns_resolver: ''", false, false, nil, "9.9.9.9"},
+		{"resolver-skip-global", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", true, false, nil, "192.168.1.1"},
+		{"resolver-untrusted", "dns_resolver: 9.9.9.9", "dns_resolver: 192.168.1.1", false, true, nil, "9.9.9.9"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			home, workspace := t.TempDir(), t.TempDir()
@@ -319,8 +337,8 @@ func TestConfigPrecedence(t *testing.T) {
 				trustConfigFixture(t, home, workspace)
 			}
 			cfg, err := loadConfig(workspace, test.skipGlobal)
-			if err != nil || !reflect.DeepEqual(cfg.ArchivePaths, test.want) {
-				t.Fatalf("archive configuration: %+v, want %v (%v)", cfg, test.want, err)
+			if err != nil || !reflect.DeepEqual(cfg.Persist, test.want) {
+				t.Fatalf("persist configuration: %+v, want %v (%v)", cfg, test.want, err)
 			}
 			if test.wantResolver != "" && cfg.dnsResolver() != test.wantResolver {
 				t.Fatalf("DNS resolver = %q, want %q", cfg.dnsResolver(), test.wantResolver)
@@ -329,18 +347,13 @@ func TestConfigPrecedence(t *testing.T) {
 	}
 }
 
-// Invalid paths must fail before execution, and overlapping literal selections
-// must neither duplicate members nor accidentally consume a similarly named tree.
-func TestArchivePathValidation(t *testing.T) {
-	for _, value := range []string{"null", "relative", "[null]", "[3]", "[true]", "['']", "[relative]", "['/home/../etc']", `["/bad\0path"]`} {
-		if _, err := parseConfig("fixture.yaml", []byte("archive_paths: "+value)); err == nil || !strings.Contains(err.Error(), "fixture.yaml") {
-			t.Errorf("accepted invalid archive_paths %s: %v", value, err)
+// Cleaning traversal before checking it could redirect a bind outside the
+// selected tree. Invalid YAML entries must not silently disappear either.
+func TestPersistPathValidation(t *testing.T) {
+	for _, value := range []string{"null", "relative", "[null]", "[3]", "[true]", "['']", "[relative]", "[/]", "[/a/.]", "['/home/../etc']", `["/bad\0path"]`} {
+		if _, err := parseConfig("fixture.yaml", []byte("persist: "+value)); err == nil || !strings.Contains(err.Error(), "fixture.yaml") {
+			t.Errorf("accepted invalid persist %s: %v", value, err)
 		}
-	}
-	cfg, err := parseConfig("fixture.yaml", []byte(`archive_paths: [/home/agent/file, /home/agent-other, /home/agent/, /home//agent, '/literal [*] file']`))
-	want := []string{"/home/agent", "/home/agent-other", "/literal [*] file"}
-	if err != nil || !reflect.DeepEqual(cfg.ArchivePaths, want) {
-		t.Fatalf("literal selections: %+v, want %v (%v)", cfg, want, err)
 	}
 }
 
@@ -459,7 +472,7 @@ func TestLoadConfigRejectsLegacyPolicy(t *testing.T) {
 				}
 				if location == "workspace" {
 					cfg, err := loadConfig(workspace, false)
-					if err != nil || cfg == nil || !reflect.DeepEqual(*cfg, config{ArchivePaths: []string{"/home/agent"}}) {
+					if err != nil || cfg == nil || !reflect.DeepEqual(*cfg, config{}) {
 						t.Fatalf("untrusted config must be ignored before parsing: cfg=%+v err=%v", cfg, err)
 					}
 					trustConfigFixture(t, home, workspace)

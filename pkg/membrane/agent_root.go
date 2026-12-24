@@ -38,7 +38,7 @@ func prepareAgentRoot(ctx context.Context, source, destination string) (retErr e
 	}
 	defer func() {
 		if retErr != nil {
-			retErr = errors.Join(retErr, removePreparedAgentRoot(destination))
+			retErr = errors.Join(retErr, removePrivateTree(destination))
 		}
 	}()
 	var copyPath func(string, string, []os.FileInfo) error
@@ -132,10 +132,13 @@ func copyTemplateFile(ctx context.Context, out io.Writer, in io.Reader) error {
 	}
 }
 
-// Imported directory modes can be readonly. Restore owner access only on the
-// independent staged directories so failed preparation and normal teardown can
-// remove them. WalkDir does not follow links into any external tree.
-func removePreparedAgentRoot(root string) error {
+// Staged and persisted directories can be read-only. WalkDir skips symlink
+// targets. Only directories need owner access to remove their children.
+func removePrivateTree(root string) error {
+	// Avoid a permission walk over ordinary session data and source checkouts.
+	if err := os.RemoveAll(root); !os.IsPermission(err) {
+		return err
+	}
 	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
 		if os.IsNotExist(err) {
 			return nil
@@ -148,7 +151,9 @@ func removePreparedAgentRoot(root string) error {
 			if err != nil {
 				return err
 			}
-			return os.Chmod(name, info.Mode().Perm()|0700)
+			if mode := info.Mode().Perm(); mode&0700 != 0700 {
+				return os.Chmod(name, mode|0700)
+			}
 		}
 		return nil
 	})

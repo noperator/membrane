@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -74,7 +75,6 @@ type sessionNames struct {
 	agentFileMounts []agentFileMount
 	directoryMounts []directoryMount
 	policyRoots     map[int]string
-	archivePaths    []string
 }
 
 type agentFileMount struct{ source, destination string }
@@ -441,9 +441,8 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 	return cleanup, gatewayIP, nil
 }
 
-// buildAgentArgs constructs docker create for a scoped workload.
-// passthrough args are appended after the image name as the container command.
-func buildAgentArgs(workspaceDir string, cfg *config, passthrough []string, s sessionNames, gatewayIP string, sysbox bool) ([]string, error) {
+// prepareAgent resolves mounts, stages persistent files and returns the Docker create arguments.
+func prepareAgent(ctx context.Context, workspaceDir string, cfg *config, passthrough []string, s sessionNames, gatewayIP string, sysbox bool) ([]string, error) {
 	if s.cgroupParent == "" {
 		return nil, errors.New("workload requires a pre-created session cgroup")
 	}
@@ -476,78 +475,59 @@ func buildAgentArgs(workspaceDir string, cfg *config, passthrough []string, s se
 		"-e", "CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt",
 	)
 
-	// Explicit live mounts also mask generated instruction/config files. Docker
-	// otherwise mounts our more-specific file through a user-mounted parent.
+	// Let Docker parse explicit mounts, including volumes-from, tmpfs and
+	// aliases through nested binds. Only explicit mounts suppress guidance.
+	args = append(args, cfg.Args...)
+	args = append(args, "--cgroup-parent="+s.cgroupParent, "--rm=false")
 	var destinations []string
 	for _, mount := range s.directoryMounts {
 		destinations = append(destinations, mount.Path)
 	}
-	for i := 0; i < len(cfg.Args); i++ {
-		arg, value, kind := cfg.Args[i], "", ""
-		for _, flag := range []string{"--mount", "--volume", "--volumes-from", "--tmpfs", "-v"} {
-			if arg == flag {
-				if i+1 == len(cfg.Args) {
-					return nil, fmt.Errorf("%s requires a mount value", flag)
-				}
-				i++
-				kind, value = flag, cfg.Args[i]
-				break
-			}
-			if strings.HasPrefix(arg, flag+"=") {
-				kind, value = flag, strings.TrimPrefix(arg, flag+"=")
-				break
-			}
+	image := agentImageName
+	if len(cfg.Persist) != 0 || len(s.agentFileMounts) != 0 && slices.ContainsFunc(cfg.Args, func(a string) bool {
+		return strings.HasPrefix(a, "-v") || strings.HasPrefix(a, "--volume") || strings.HasPrefix(a, "--mount") || strings.HasPrefix(a, "--tmpfs")
+	}) {
+		// Inspect explicit mounts first. Docker rejects duplicate targets at
+		// create time, and a persistence bind would hide the image path we
+		// need to validate. Pin the inspected image for the real workload.
+		out, err := exec.CommandContext(ctx, "docker", append(args, image)...).CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("create mount inspection container: %s: %w", out, err)
 		}
-		if kind == "" && strings.HasPrefix(arg, "-v") && len(arg) > 2 {
-			kind, value = "-v", arg[2:]
+		var plan []selection
+		staged := filepath.Join(s.runtimeDir, "agent-root")
+		err = inspectAgentRoot(ctx, s.agentContainer, func(root agentFilesystem) error {
+			image, destinations = root.image, root.mounts
+			plan, err = root.planPersistence(staged, cfg.Persist, s.agentFileMounts)
+			return err
+		})
+		if removeErr := exec.Command("docker", "rm", "-v", s.agentContainer).Run(); err != nil || removeErr != nil {
+			return nil, fmt.Errorf("inspect mount destinations: %w", errors.Join(err, removeErr))
 		}
-		if kind == "--volumes-from" {
-			container, _, _ := strings.Cut(value, ":")
-			out, err := exec.Command("docker", "inspect", "-f", "{{json .Mounts}}", container).Output()
-			if err != nil {
-				return nil, fmt.Errorf("inspect inherited mounts from %s: %w", container, err)
-			}
-			var mounts []struct{ Destination string }
-			if err := json.Unmarshal(out, &mounts); err != nil {
-				return nil, fmt.Errorf("decode inherited mounts from %s: %w", container, err)
-			}
-			for _, mount := range mounts {
-				destinations = append(destinations, filepath.Clean(mount.Destination))
-			}
-		} else if kind == "--mount" {
-			fields, err := csv.NewReader(strings.NewReader(value)).Read()
-			if err != nil {
-				return nil, fmt.Errorf("parse --mount: %w", err)
-			}
-			for _, field := range fields {
-				key, val, _ := strings.Cut(field, "=")
-				if key = strings.ToLower(key); key == "dst" || key == "destination" || key == "target" {
-					destinations = append(destinations, filepath.Clean(val))
+		mounts, err := s.stagePersistence(ctx, plan)
+		if err != nil {
+			return nil, fmt.Errorf("prepare session artifacts: %w", err)
+		}
+		for _, mount := range mounts {
+			args = append(args, "--mount", directoryBind(mount.source, mount.destination, false))
+			// A staged instruction can move with its persisted parent. Keep
+			// binding the original file read-only at its container path.
+			for i, file := range s.agentFileMounts {
+				if within(file.destination, mount.destination) && file.source == filepath.Join(staged, file.destination) {
+					s.agentFileMounts[i].source = filepath.Join(s.dir, "artifacts", file.destination)
 				}
 			}
-		} else if kind != "" {
-			fields := strings.Split(value, ":")
-			destination := fields[0]
-			if kind != "--tmpfs" && len(fields) > 1 {
-				destination = fields[1]
-			}
-			destinations = append(destinations, filepath.Clean(destination))
 		}
 	}
 files:
 	for _, file := range s.agentFileMounts {
 		for _, destination := range destinations {
-			if file.destination == destination || strings.HasPrefix(file.destination, strings.TrimSuffix(destination, "/")+"/") {
+			if within(file.destination, destination) {
 				continue files
 			}
 		}
 		args = append(args, "--mount", directoryBind(file.source, file.destination, true))
 	}
-	// Extra args from config.
-	args = append(args, cfg.Args...)
-	// Session identity takes precedence over a configured Docker parent.
-	args = append(args, "--cgroup-parent="+s.cgroupParent, "--rm=false")
-
 	if title := os.Getenv("MEMBRANE_TITLE"); title != "" {
 		args = append(args, "-e", "MEMBRANE_TITLE="+title)
 	}
@@ -556,7 +536,7 @@ files:
 	args = append(args, "-e", fmt.Sprintf("MEMBRANE_AGENT_ID=%d:%d", s.agentUID, s.agentGID))
 
 	// Image name.
-	args = append(args, agentImageName)
+	args = append(args, image)
 
 	// Passthrough args (non-flag arguments to membrane binary).
 	args = append(args, passthrough...)
@@ -622,7 +602,6 @@ func runAgent(ctx context.Context, s sessionNames, args []string) (retErr error)
 			cancelSetup()
 		}
 	}()
-	var archiveExclusions []string
 	if args[0] == "create" {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
 			for i, arg := range args {
@@ -634,29 +613,13 @@ func runAgent(ctx context.Context, s sessionNames, args []string) (retErr error)
 		if out, err := exec.CommandContext(setupCtx, "docker", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("create agent: %s: %w", out, err)
 		}
-		var err error
-		archiveExclusions, err = copyAgentRoot(setupCtx, filepath.Join(s.runtimeDir, "agent-root"), s.agentContainer, s.agentUID, s.agentGID)
-		if err != nil {
+		if err := copyAgentRoot(setupCtx, filepath.Join(s.runtimeDir, "agent-root"), s.agentContainer, s.agentUID, s.agentGID); err != nil {
 			return fmt.Errorf("prepare agent filesystem: %w", err)
 		}
 		args = []string{"start", "--attach", "--interactive", s.agentContainer}
 	}
 	if err := setupCtx.Err(); err != nil {
 		return err
-	}
-	if len(s.archivePaths) != 0 {
-		defer func() {
-			// An earlier workload cancellation must not cancel orderly collection;
-			// another signal abandons the export and lets owned cleanup continue.
-			archiveCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-			defer stop()
-			if err := archiveAgent(archiveCtx, s, archiveExclusions); err != nil {
-				// The CLI preserves ExitError's status. Report collection separately
-				// so that doing so cannot hide a second failure.
-				fmt.Fprintf(os.Stderr, "membrane: archive failed: %v\n", err)
-				retErr = errors.Join(retErr, fmt.Errorf("archive agent files: %w", err))
-			}
-		}()
 	}
 	agentDone := make(chan error, 1)
 	go func() { agentDone <- execDocker(args) }()

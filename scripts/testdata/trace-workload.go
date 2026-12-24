@@ -53,14 +53,6 @@ func connect(family, port int, loopback bool) bool {
 }
 
 func main() {
-	// Archive acceptance leaves a real DinD writer alive until the outer session
-	// stops; a completed inner command cannot prove descendant-writer draining.
-	if len(os.Args) == 3 && os.Args[1] == "archive-writer" {
-		for {
-			must(os.WriteFile(os.Args[2], []byte(strconv.FormatInt(time.Now().UnixNano(), 10)), 0o600))
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
 	token := os.Args[1]
 	port, err := strconv.Atoi(os.Args[2])
 	must(err)
@@ -131,7 +123,9 @@ func main() {
 		importCmd.Stdin = &archive
 		must(importCmd.Run())
 		must(command("docker", "run", "--rm", image, "/probe", "inner-"+token, strconv.Itoa(port+100)).Run())
-		must(command("docker", "rmi", image).Run())
+		// A completed inner command cannot exercise shutdown with live descendants.
+		must(command("docker", "run", "-d", "--name", "held", image, "/probe", "held", "0", "hold").Run())
+		must(command("docker", "inspect", "-f", "held running={{.State.Running}}", "held").Run())
 		fmt.Println("DIND", token, "ok")
 	}
 }

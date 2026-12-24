@@ -1,5 +1,5 @@
 # Workspace .membrane.yaml entries are appended to the global list, not
-# replaced. This applies to mounts, sealed, readonly, allow, deny, and args.
+# replaced. This applies to mounts, persist, sealed, readonly, allow, deny, and args.
 
 # `mounts` selects additional existing directories at canonical host paths. The
 # primary workspace remains the working directory and defaults to `rw`. Entries
@@ -14,10 +14,13 @@ mounts:
   - type: git-meta
     mode: ro
 
-# `archive_paths` lists agent directories that should be saved at shutdown to
-# sessions/<id>/artifacts.tar.gz. Mounts are excluded.
-archive_paths:
-  - /home/agent
+# `persist` mirrors absolute paths under ~/.membrane/sessions/<id>/artifacts/.
+# Directories end with a slash. Other paths are regular files.
+persist:
+  - /home/agent/.claude/
+  - /home/agent/.codex/
+  - /home/agent/.kimi-code/
+  - /home/agent/.pi/
 
 # `dns_resolver` is the upstream DNS resolver used by the handler's dns-proxy.
 # Defaults to 1.1.1.1 if not set.
