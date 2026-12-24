@@ -29,6 +29,17 @@ done
         exit 1
     }
 
+if [ -n "${MEMBRANE_POLICY_FILE:-}" ]; then
+    if ! lsms=$(cat /active-lsms); then
+        echo "ERROR: filesystem policy cannot read /sys/kernel/security/lsm. Check securityfs on the Docker host." >&2
+        exit 1
+    fi
+    if [[ ,$lsms, != *,bpf,* ]]; then
+        echo "ERROR: filesystem policy requires active BPF LSM. Enable bpf in the Docker host's boot lsm= list and reboot." >&2
+        exit 1
+    fi
+fi
+
 # Identify internal vs external interface
 DEFAULT_GW_IF=$(ip route | grep '^default' | awk '{print $5}' | head -1)
 INTERNAL_IF=""
@@ -326,6 +337,7 @@ fi
 
 # Signal ready only after every requested service is ready and alive.
 check_children
-touch /tmp/handler-ready
+# A nonempty marker confirms the active LSM list was checked for policy sessions.
+printf %s "${lsms:-}" > /tmp/handler-ready
 echo "Handler ready."
 wait_for_critical_exit

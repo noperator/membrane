@@ -34,43 +34,6 @@ func dockerHostScript(ctx context.Context, script string, args ...string) *exec.
 	return cmd
 }
 
-// Check on the Docker host: Docker's default AppArmor confinement blocks
-// securityfs reads in the handler. BPF LSM is the supported-host baseline even
-// when this session has no filesystem objects to enroll.
-func checkBPFLSM(ctx context.Context) error {
-	if out, err := dockerHostScript(ctx, bpfLSMPreflight).CombinedOutput(); err != nil {
-		return fmt.Errorf("check BPF LSM: %s: %w", out, err)
-	}
-	return nil
-}
-
-// A missing/unreadable kernel config means unknown, not unsupported.
-const bpfLSMPreflight = `
-lsm_readable=1
-lsms=$(cat /sys/kernel/security/lsm 2>/dev/null) || lsm_readable=0
-case ",$lsms," in
-  *,bpf,*) ;;
-  *)
-    config=$(gzip -cd /proc/config.gz 2>/dev/null) || config=
-    if [ -z "$config" ]; then
-      config=$(cat "/boot/config-$(uname -r)" 2>/dev/null) || config=
-    fi
-    if printf '%s\n' "$config" | grep -qx 'CONFIG_BPF_LSM=y'; then
-      if [ "$lsm_readable" = 0 ]; then
-        echo "filesystem policy: kernel supports BPF LSM but /sys/kernel/security/lsm cannot be read; check the Docker host's securityfs mount before changing boot configuration" >&2
-      else
-        echo "filesystem policy: BPF LSM is supported but not active; add bpf to the boot lsm= list, reboot, and rerun setup" >&2
-      fi
-    elif [ -n "$config" ]; then
-      echo "filesystem policy: current kernel does not support BPF LSM (CONFIG_BPF_LSM=y required); install a supported Ubuntu kernel and reboot" >&2
-    else
-      echo "filesystem policy: cannot determine kernel BPF LSM support (kernel config unavailable), and bpf is not visible in /sys/kernel/security/lsm; check the Docker host's kernel config and active LSMs before configuring boot" >&2
-    fi
-    exit 1
-    ;;
-esac
-`
-
 // An empty parent alone is insufficient: kill and drain the entire subtree.
 func stopWorkload(s sessionNames) error {
 	if s.cgroupParent == "" {

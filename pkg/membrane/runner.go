@@ -282,7 +282,10 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			"-e", "MEMBRANE_TRACE_FILE=/trace/"+filepath.Base(traceLogFile),
 			"-v", traceDir+":/trace")
 	}
+	readyTest := "-f"
 	if policyFile != "" {
+		// Older handlers touch an empty marker without checking the active LSMs.
+		readyTest = "-s"
 		roots := make([]int, 0, len(s.policyRoots))
 		for root := range s.policyRoots {
 			roots = append(roots, root)
@@ -292,6 +295,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			handlerArgs = append(handlerArgs, "--mount", directoryBind(s.policyRoots[root], "/policy-roots/"+strconv.Itoa(root), true))
 		}
 		handlerArgs = append(handlerArgs,
+			"--mount", "type=bind,src=/sys/kernel/security/lsm,dst=/active-lsms,readonly",
 			"-v", policyFile+":/etc/membrane/policy.json:ro",
 			"-e", "MEMBRANE_POLICY_FILE=/etc/membrane/policy.json",
 			"-e", "MEMBRANE_POLICY_ROOTS=/policy-roots")
@@ -346,7 +350,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			return cleanup, "", err
 		}
 		if exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
-			"test", "-f", "/tmp/handler-ready").Run() == nil {
+			"test", readyTest, "/tmp/handler-ready").Run() == nil {
 			break
 		}
 		running, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", s.handlerContainer).Output()
@@ -354,7 +358,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			logs, _ := exec.CommandContext(ctx, "docker", "logs",
 				s.handlerContainer).CombinedOutput()
 			return cleanup, "", fmt.Errorf(
-				"handler exited or did not become ready within 30s\nHandler logs:\n%s", logs)
+				"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler)\nHandler logs:\n%s", logs)
 		}
 		time.Sleep(time.Second)
 	}

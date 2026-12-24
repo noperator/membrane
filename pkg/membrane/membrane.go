@@ -138,9 +138,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 			return fmt.Errorf("resolve trace log path: %w", err)
 		}
 	}
-	if err := checkBPFLSM(ctx); err != nil {
-		return err
-	}
 
 	policyFile := ""
 	if len(policy) != 0 {

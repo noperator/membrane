@@ -752,10 +752,13 @@ def check_handler(ctx, session, traced=True, policy=False):
           "handler control is scoped to its workload cgroup")
     check(ctx, "/policy-pins" not in mounts and "/sys/fs/bpf" not in mounts,
           "no bpffs or policy pin mount")
+    lsms = mounts.get("/active-lsms")
+    check(ctx, (lsms is not None) == policy and "/sys/kernel/security" not in mounts
+          and (not policy or (lsms["Source"] == "/sys/kernel/security/lsm" and not lsms["RW"])),
+          "only filesystem policy mounts the read-only active LSM list")
     if policy:
         roots = [m for path, m in mounts.items() if path.startswith("/policy-roots/")]
-        check(ctx, "/sys/kernel/security" not in mounts
-              and roots and all(not m["RW"] for m in roots)
+        check(ctx, roots and all(not m["RW"] for m in roots)
               and "/etc/membrane/policy.json" in mounts and not mounts["/etc/membrane/policy.json"]["RW"],
               "trusted enrollment mounts")
     return data
@@ -801,8 +804,11 @@ if artifacts and args[0] == "create":
 if artifacts and args[0] == "rm" and args[-1].startswith("membrane-handler-"):
     logs = subprocess.run([{shutil.which("docker")!r}, "logs", args[-1]], capture_output=True, text=True)
     (Path(artifacts) / "failed-handler.log").write_text(logs.stdout + logs.stderr)
-if args[0] == "run" and "membrane-handler" in args and os.getenv("FAIL_BPF"):
-    args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
+if args[0] == "run" and "membrane-handler" in args:
+    if os.getenv("FAIL_BPF"):
+        args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
+    if os.getenv("TEST_LSM_FILE"):
+        args = [a.replace("src=/sys/kernel/security/lsm,", "src=" + os.environ["TEST_LSM_FILE"] + ",") for a in args]
 # Observe the subtree before the handler's own shutdown can drain it.
 if args[0] == "stop" and args[-1].startswith("membrane-handler-") and os.getenv("CHECK_START"):
     if subprocess.run([{shutil.which("docker")!r}, "exec", args[-1], "sh", "-ec",
@@ -861,6 +867,7 @@ def group_25(ctx):
               "workload runs beneath pre-created parent")
         b = sessions.enter_context(trace_session(ctx, "trace-b", 45102))
         b.wait_for("trace-b.first")
+        check_handler(ctx, b)
         run(ctx, ["docker", "run", "--rm", "--network=none", "-v", str(base / "trace-workload") + ":/probe:ro",
                "--entrypoint=/probe", "membrane-agent", "trace-other", "45301"])
         a.release()
@@ -1052,7 +1059,7 @@ def group_30(ctx):
     run(ctx, ["go", "build", "-buildvcs=false", "-o", str(ctx.workdir / "policy-dind"),
               str(REPO_ROOT / "scripts/testdata/policy-dind.go")],
         env=dict(ctx.environment, CGO_ENABLED="0", GOOS="linux", GOARCH=arch))
-    for name in ("a", "b", "failed", "snapshot", "late"):
+    for name in ("a", "b", "snapshot", "late"):
         directory = ctx.workdir / name
         directory.mkdir()
         copy_policy_workload(directory)
@@ -1110,17 +1117,30 @@ for name, readable in [('protected', False), ('readonly', True)]:
         a.release(); a.wait(); cleaned(ctx, a)
 
     env = trace_docker_env(ctx)
-    failed_dir = ctx.workdir / "failed"
-    (failed_dir / "protected").write_text("secret\n")
-    (failed_dir / ".membrane.yaml").write_text("sealed: [protected]\n")
-    with Session(ctx, failed_dir, ["touch", "first-instruction"], options=["--no-trace"], env=dict(env, FAIL_BPF="1", BPF_FAILURE_ARTIFACTS=str(failed_dir))) as failed:
-        output = failed.wait(expected=None)
-        check(ctx, failed.process.returncode != 0 and "load filesystem policy BPF" in output, "LSM setup failure aborts clearly")
-        check(ctx, not (failed_dir / "first-instruction").exists(), "failed policy never starts workload")
-        check(ctx, not (failed_dir / "agent-created").exists()
-              and "Handler ready." not in (failed_dir / "failed-handler.log").read_text(),
-              "failed policy neither signals ready nor creates agent")
-        cleaned(ctx, failed)
+    # A successful BPF load alone cannot prove the LSM is active. Exercise the
+    # real handler without changing the host's boot settings or securityfs.
+    inactive = ctx.workdir / "lsms"
+    inactive.write_text("capability,apparmor,bpf_test")
+    (ctx.workdir / "empty-dir").mkdir()
+    for name, fault, message in (
+        ("load", dict(FAIL_BPF="1"), "load filesystem policy BPF"),
+        ("inactive", dict(TEST_LSM_FILE=str(inactive)), "requires active BPF LSM"),
+        ("unreadable", dict(TEST_LSM_FILE=str(ctx.workdir / "empty-dir")), "cannot read /sys/kernel/security/lsm"),
+        ("missing", dict(TEST_LSM_FILE=str(ctx.workdir / "missing-lsms")), "missing-lsms"),
+    ):
+        failed_dir = ctx.workdir / name
+        failed_dir.mkdir()
+        (failed_dir / "protected").write_text("secret\n")
+        (failed_dir / ".membrane.yaml").write_text("sealed: [protected]\n")
+        failure_env = dict(env, BPF_FAILURE_ARTIFACTS=str(failed_dir), **fault)
+        with Session(ctx, failed_dir, ["touch", "first-instruction"], options=["--no-trace"], env=failure_env) as failed:
+            output = failed.wait(expected=None)
+            check(ctx, failed.process.returncode != 0 and message in output, name + ": LSM setup failure aborts clearly")
+            check(ctx, not (failed_dir / "first-instruction").exists(), "failed policy never starts workload")
+            check(ctx, not (failed_dir / "agent-created").exists()
+                  and "Handler ready." not in (failed_dir / "failed-handler.log").read_text(),
+                  "failed policy neither signals ready nor creates agent")
+            cleaned(ctx, failed)
 
     directory = ctx.workdir / "snapshot"
     for name in ("late", "moved", "tree"):
