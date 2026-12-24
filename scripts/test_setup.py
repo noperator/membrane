@@ -232,6 +232,47 @@ class ServiceSetupTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
 
+    @unittest.skipUnless(shutil.which("visudo") and shutil.which("dpkg"), "requires Ubuntu setup tools")
+    def test_cgroup_sudoers(self):
+        # A bad update must not remove a working grant or overwrite an admin file.
+        script = self.root / "install-linux.sh"
+        source = (SCRIPTS / script.name).read_text()
+        script.write_text(source.replace("/etc/sudoers.d", str(self.root)).replace("/usr/bin/sudo", "sudo"))
+        commands = r'''
+source "$1"
+sudo() {
+    case "$1" in
+        -V) echo "Sudo version 1.9.15p5" ;;
+        -u) shift 3; "$@" ;;
+        -kn) [[ "$3" != /usr/bin/tee || -z "$FAIL_KILL" ]] ;;
+        visudo) if [[ "$2" == -csf ]]; then command "$@"; fi ;;
+        chown|/usr/bin/rmdir) return 0 ;;
+        tee) /usr/bin/tee "$2" ;;
+        test|mktemp|chmod|head|ln|mv|rm) command "$@" ;;
+        *) exit 99 ;;
+    esac
+}
+install_cgroup_sudoers
+'''
+        def install(fail=""):
+            env = dict(self.env, SUDO_UID="1000", FAIL_KILL=fail, MEMBRANE_COLIMA="0")
+            return subprocess.run(["bash", "-c", commands, "bash", script], env=env, capture_output=True, text=True)
+
+        dest = self.root / f"membrane-{os.getuid() or 1000}"
+        for _ in range(2):
+            result = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o440)
+        original = dest.read_bytes() + b"# previous version\n"
+        dest.unlink()
+        dest.write_bytes(original)
+        self.assertNotEqual(install("1").returncode, 0)
+        self.assertEqual(dest.read_bytes(), original)
+        dest.write_text("# local admin\n")
+        self.assertNotEqual(install().returncode, 0)
+        self.assertEqual(dest.read_text(), "# local admin\n")
+        self.assertFalse(list(self.root.glob(".membrane-*")))
+
     def test_sysbox_enablement_and_repeated_setup(self):
         units = ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service")
         state = {"units": dict.fromkeys(units, "disabled")}

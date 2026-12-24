@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -192,31 +194,56 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host command fixtures")
 	}
-	for _, mode := range []string{"network-only", "policy", "tracing", "drain-failure"} {
+	for _, mode := range []string{"network-only", "policy", "tracing", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
 			t.Setenv("TEST_ROOT", dir)
-			t.Setenv("TEST_CGROUP", filepath.Join(dir, "cgroup"))
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			hostFixtureCommand(t, dir, "sudo", `
-[ "$1" != -- ] || shift
-exec "$@"`)
-			hostFixtureCommand(t, dir, "mkdir", `
-[ "$1" = /sys/fs/cgroup/membrane-fixture ] || exit 99
-/bin/mkdir "$TEST_CGROUP"
-echo 'populated 0' > "$TEST_CGROUP/cgroup.events"
-touch "$TEST_CGROUP/cgroup.kill"`)
-			hostFixtureCommand(t, dir, "rmdir", `
-echo remove-cgroup >> "$TEST_ROOT/calls"
-test "$1" = /sys/fs/cgroup/membrane-fixture`)
-			hostFixtureCommand(t, dir, "sh", `
-echo kill-and-drain >> "$TEST_ROOT/calls"
-exec /bin/sh -seu -- "$TEST_CGROUP"`)
+			t.Setenv("MODE", mode)
+			driver := "cgroupfs"
+			name := fmt.Sprintf("membraneu%ds0123456789abcdef", os.Getuid())
+			if mode == "policy" {
+				driver = "systemd"
+				name += ".slice"
+			}
+			t.Setenv("DRIVER", driver)
+			path := filepath.Join(dir, name)
+			t.Setenv("TEST_CGROUP", path)
+			root, command := cgroupRoot, cgroupExec
+			t.Cleanup(func() { cgroupRoot, cgroupExec = root, command })
+			cgroupRoot = dir
+			cgroupExec = func(ctx context.Context, program string, args ...string) *exec.Cmd {
+				if os.Geteuid() != 0 {
+					if program != "/usr/bin/sudo" || len(args) < 3 || !slices.Equal(args[:2], []string{"-kn", "--"}) {
+						t.Fatalf("unexpected privileged invocation: %s %q", program, args)
+					}
+					program, args = args[2], args[3:]
+				}
+				return exec.CommandContext(ctx, "host", append([]string{program}, args...)...)
+			}
+			hostFixtureCommand(t, dir, "host", `
+set -eu
+if [ "$MODE" = unauthorized ]; then echo denied >&2; exit 1; fi
+case "$*" in
+  "/usr/bin/mkdir $TEST_CGROUP"|"/usr/bin/systemctl start ${TEST_CGROUP##*/}")
+    mkdir "$TEST_CGROUP"
+    echo 'populated 0' > "$TEST_CGROUP/cgroup.events" ;;
+  "/usr/bin/rmdir $TEST_CGROUP"|"/usr/bin/systemctl stop ${TEST_CGROUP##*/}")
+    echo remove-cgroup >> "$TEST_ROOT/calls" ;;
+  "/usr/bin/tee $TEST_CGROUP/cgroup.kill")
+    read -r value && [ "$value" = 1 ] || exit 98
+    echo kill-and-drain >> "$TEST_ROOT/calls"
+    if [ "$MODE" = kill-failure ]; then exit 1; fi
+    if [ "$MODE" = drain-failure ]; then echo invalid; else echo 'populated 0'; fi > "$TEST_CGROUP/cgroup.events" ;;
+  *) exit 99 ;;
+esac`)
 			hostFixtureCommand(t, dir, "docker", `
 echo "docker $*" >> "$TEST_ROOT/calls"
 case "$1 $2" in
-  'info --format') echo '2 cgroupfs' ;;
+  'info --format') echo "2 $DRIVER" ;;
+  'rm -f') if [ "$MODE" = rm-failure ]; then exit 1; fi ;;
+  'container ls') if [ "$MODE" = rm-failure ]; then echo agent; fi ;;
   'run -d') printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;
@@ -225,7 +252,7 @@ esac`)
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.id, s.agentContainer, s.handlerContainer = "fixture", "agent", "handler"
+			s.id, s.agentContainer, s.handlerContainer = "0123456789abcdef", "agent", "handler"
 			s.internalNetwork, s.externalNetwork, s.caVolume = "internal", "external", "ca"
 			s.policyRoots = map[int]string{0: dir, 2: "/extra with spaces"}
 			policy := ""
@@ -233,6 +260,12 @@ esac`)
 				policy = filepath.Join(dir, "policy.json")
 			}
 			cleanup, _, err := startSession(context.Background(), &s, &config{}, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			if mode == "unauthorized" {
+				if err == nil || !strings.Contains(err.Error(), "denied") || (os.Geteuid() != 0 && !strings.Contains(err.Error(), "install-linux.sh")) {
+					t.Fatalf("missing setup diagnostic: %v", err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -240,7 +273,7 @@ esac`)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"--cgroupns=private", "type=bind,src=/sys/fs/cgroup/membrane-fixture,dst=/workload-cgroup", "MEMBRANE_TARGET_CGROUP=/workload-cgroup"} {
+			for _, want := range []string{"--cgroupns=private", "type=bind,src=" + path + ",dst=/workload-cgroup", "MEMBRANE_TARGET_CGROUP=/workload-cgroup"} {
 				if !strings.Contains(string(args), want) {
 					t.Errorf("missing scoped mount setting %q: %s", want, args)
 				}
@@ -260,8 +293,8 @@ esac`)
 					}
 				}
 			}
-			if mode == "drain-failure" {
-				if err := os.WriteFile(filepath.Join(dir, "cgroup/cgroup.events"), []byte("invalid\n"), 0600); err != nil {
+			if mode != "network-only" {
+				if err := os.WriteFile(filepath.Join(path, "cgroup.events"), []byte("populated 1\nfrozen 0\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -277,7 +310,10 @@ esac`)
 			if readErr != nil || again != err || string(after) != string(calls) {
 				t.Fatalf("repeated cleanup changed resources/result: first=%v second=%v read=%v\n%s", err, again, readErr, after)
 			}
-			if mode == "drain-failure" {
+			if strings.Contains(string(calls), "kill-and-drain") != (mode != "network-only") {
+				t.Fatalf("unexpected conditional kill: %s", calls)
+			}
+			if mode == "kill-failure" || mode == "drain-failure" || mode == "rm-failure" {
 				if err == nil || strings.Contains(string(calls), "docker stop") || strings.Contains(string(calls), "remove-cgroup") {
 					t.Fatalf("released security resources without draining: %v\n%s", err, calls)
 				}
@@ -288,6 +324,9 @@ esac`)
 			}
 			last := -1
 			for _, step := range []string{"docker rm -f agent", "kill-and-drain", "docker stop -t 10 handler", "docker rm handler", "remove-cgroup", "docker network rm internal", "docker network rm external", "docker volume rm ca"} {
+				if step == "kill-and-drain" && mode == "network-only" {
+					continue
+				}
 				next := strings.Index(string(calls), step)
 				if next <= last {
 					t.Fatalf("teardown step %q missing/out of order:\n%s", step, calls)

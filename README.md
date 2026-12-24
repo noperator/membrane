@@ -52,6 +52,8 @@ On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abios
 
 On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
 
+Native Linux requires sudo 1.9.10 or newer. Setup installs `/etc/sudoers.d/membrane-<uid>` to let your account create, terminate and remove its own Membrane cgroups without a password prompt. **Existing Linux users** should run `bash ~/.membrane/src/scripts/install-linux.sh` once as their login user. To revoke access after all sessions exit, run `sudo rm /etc/sudoers.d/membrane-$(id -u)`. Reset leaves this file in place.
+
 </details>
 
 ### Usage

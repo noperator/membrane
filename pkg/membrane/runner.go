@@ -105,36 +105,38 @@ func createSessionCgroup(ctx context.Context, s *sessionNames) (func() error, er
 	if len(layout) != 2 {
 		return cleanup, fmt.Errorf("unexpected Docker cgroup configuration: %q", out)
 	}
-	var parent string
+	name := fmt.Sprintf("membraneu%ds%s", os.Getuid(), s.id)
+	if runtime.GOOS == "darwin" {
+		name = "membrane" + s.id
+		if layout[1] == "cgroupfs" {
+			name = "membrane-" + s.id
+		}
+	}
 	var create, remove []string
 	switch layout[0] + " " + layout[1] {
 	case "2 cgroupfs":
-		parent = "/membrane-" + s.id
-		path := "/sys/fs/cgroup" + parent
+		s.cgroupParent = "/" + name
+		path := sessionCgroupPath(*s)
 		create, remove = []string{"mkdir", path}, []string{"rmdir", path}
 	case "2 systemd":
 		// A systemd slice without hyphens is at the root.
-		parent = "membrane" + s.id + ".slice"
-		create, remove = []string{"systemctl", "start", parent}, []string{"systemctl", "stop", parent}
+		s.cgroupParent = name + ".slice"
+		create, remove = []string{"systemctl", "start", s.cgroupParent}, []string{"systemctl", "stop", s.cgroupParent}
 	default:
 		return cleanup, fmt.Errorf("Membrane requires cgroup v2 with cgroupfs or systemd; Docker reports %q", layout[0]+" "+layout[1])
 	}
-	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
-		fmt.Fprintln(os.Stderr, "membrane: requesting sudo to manage workload cgroups")
-	}
-	s.cgroupParent = parent
 	cleanup = func() error {
-		if out, err := dockerHostCommand(context.Background(), remove...).CombinedOutput(); err != nil {
-			return fmt.Errorf("remove session cgroup %s: %s: %w", s.cgroupParent, out, err)
+		if err := runCgroupCommand(context.Background(), "", remove...); err != nil {
+			return fmt.Errorf("remove session cgroup %s: %w", s.cgroupParent, err)
 		}
 		return nil
 	}
-	if out, err := dockerHostCommand(ctx, create...).CombinedOutput(); err != nil {
+	if err := runCgroupCommand(ctx, "", create...); err != nil {
 		if ctx.Err() == nil {
 			// A failed mkdir may mean the path already belongs to someone else.
 			cleanup = func() error { return nil }
 		}
-		return cleanup, fmt.Errorf("pre-create session cgroup (requires host permission for %s): %s: %w", strings.Join(create, " "), out, err)
+		return cleanup, fmt.Errorf("pre-create session cgroup %s: %w", s.cgroupParent, err)
 	}
 	return cleanup, nil
 }

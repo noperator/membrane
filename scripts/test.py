@@ -56,17 +56,6 @@ def command_details(args, expected, actual, stdout, stderr):
             f"stdout:\n{stdout}\nstderr:\n{stderr}")
 
 
-def start_process(args, *, detach=False, **kwargs):
-    if detach or sys.platform != "linux":
-        return subprocess.Popen(args, start_new_session=True, **kwargs)
-    # Keep the native host's controlling terminal and sudo timestamp, but give
-    # each command its own process group for timeout cleanup. A small exec
-    # wrapper supports Python 3.10 without preexec_fn in our threaded runner.
-    return subprocess.Popen([sys.executable, "-c",
-                             "import os, sys; os.setpgrp(); os.execvp(sys.argv[1], sys.argv[1:])",
-                             *args], **kwargs)
-
-
 def run(ctx, args, *, cwd=None, env=None, input=None, timeout=120, expected=0):
     """Capture every command; expected=None leaves status checks to the caller."""
     cwd = cwd if cwd is not None else ctx.workdir
@@ -74,7 +63,7 @@ def run(ctx, args, *, cwd=None, env=None, input=None, timeout=120, expected=0):
     actual, stdout, stderr = "not started", "", ""
     problem = None
     try:
-        with start_process(args, detach=ctx is None, cwd=cwd, env=env, text=True,
+        with subprocess.Popen(args, start_new_session=True, cwd=cwd, env=env, text=True,
                            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
@@ -610,8 +599,8 @@ class Session:
             if self.use_terminal:
                 self.terminal = pty.openpty()
                 self.terminal_state = termios.tcgetattr(self.terminal[1])
-            self.process = start_process(
-                self.args, cwd=self.directory, env=self.env,
+            self.process = subprocess.Popen(
+                self.args, start_new_session=True, cwd=self.directory, env=self.env,
                 stdin=self.terminal[1] if self.terminal else subprocess.DEVNULL,
                 stdout=self.log, stderr=self.log)
         except OSError as error:
@@ -764,18 +753,27 @@ def check_handler(ctx, session, traced=True, policy=False):
     return data
 
 
+def cgroup_names(session_id):
+    if sys.platform == "darwin":
+        return "membrane-" + session_id, "membrane" + session_id + ".slice"
+    name = f"membraneu{os.getuid()}s{session_id}"
+    return name, name + ".slice"
+
+
 def cleaned(ctx, session):
     host_prefix = ["colima", "ssh", "--profile", "membrane", "--"] if sys.platform == "darwin" else []
     resources = (("container", "agent"), ("container", "handler"), ("network", "internal"),
                  ("network", "external"), ("volume", "ca"))
     check(ctx, all(run(ctx, ["docker", kind, "inspect", "membrane-" + name + "-" + session.id], expected=None).returncode != 0
               for kind, name in resources), session.directory.name + ": session Docker resources removed")
-    check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", path], expected=None).returncode == 0 for path in
-              ("/sys/fs/cgroup/membrane-" + session.id, "/sys/fs/cgroup/membrane" + session.id + ".slice")),
+    check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", "/sys/fs/cgroup/" + name], expected=None).returncode == 0
+              for name in cgroup_names(session.id)),
           session.directory.name + ": session parent removed")
-    prefix = [*host_prefix, "sudo", "-n"] if sys.platform == "darwin" or os.geteuid() != 0 else []
-    check(ctx, run(ctx, [*prefix, "test", "!", "-d", "/sys/fs/bpf/membrane/" + session.id], expected=None).returncode == 0,
-          session.directory.name + ": no policy pin directory created")
+    if sys.platform == "darwin" or os.access("/sys/fs/bpf", os.X_OK):
+        check(ctx, run(ctx, [*host_root(), "test", "!", "-d", "/sys/fs/bpf/membrane/" + session.id], expected=None).returncode == 0,
+              session.directory.name + ": no policy pin directory created")
+    else:
+        ctx.output.append(f"SKIP {session.directory.name}: policy pin directory check requires access to /sys/fs/bpf")
 
 
 def build_trace_workload(ctx):
@@ -1040,10 +1038,9 @@ def update_snapshot_workspace(ctx, session, changes):
     script = f"""import os
 from pathlib import Path
 directory = Path({str(session.directory)!r})
-session_id = {session.id!r}
 cgroup = next(line.split(':', 2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines()
               if line.startswith('0::'))
-parents = {{'membrane-' + session_id, 'membrane' + session_id + '.slice'}}
+parents = set({cgroup_names(session.id)!r})
 if parents.intersection(Path(cgroup).parts):
     raise RuntimeError('host mutator is inside session cgroup: ' + cgroup)
 print('PASS trusted Docker-host mutator outside session cgroup: ' + cgroup, flush=True)
@@ -1188,7 +1185,7 @@ def workload_cgroup(ctx, session):
 def host_root():
     if sys.platform == "darwin":
         return ["colima", "ssh", "--profile", "membrane", "--", "sudo", "-n"]
-    return ["sudo", "-n"] if os.geteuid() != 0 else []
+    return []
 
 
 def lifecycle_session(ctx, token, *, policy=False, env=None):
@@ -1257,8 +1254,11 @@ assert os.access('/workload-cgroup/cgroup.kill', os.W_OK)
 assert Path('/workload-cgroup/cgroup.events').read_text().splitlines().count('populated 1') == 1
 """, survivor_cgroup])
                 check(ctx, True, component + ": handler cannot access concurrent session cgroup")
-                run(ctx, [*host_root(), "test", "!", "-e", "/sys/fs/bpf/membrane/" + session.id])
-                check(ctx, True, component + ": active policy needs no pin directory")
+                if sys.platform == "darwin" or os.access("/sys/fs/bpf", os.X_OK):
+                    run(ctx, [*host_root(), "test", "!", "-e", "/sys/fs/bpf/membrane/" + session.id])
+                    check(ctx, True, component + ": active policy needs no pin directory")
+                else:
+                    ctx.output.append(f"SKIP {component}: active policy pin directory check requires access to /sys/fs/bpf")
                 os.kill(session.process.pid, signal.SIGSTOP)
                 try:
                     # Process namespace PIDs, read from the actual direct children.
@@ -2988,16 +2988,6 @@ def main():
             print(f"FAIL {error}")
             return 1
         print(result.stdout + result.stderr, end="", flush=True)
-
-    if sys.platform == "linux" and os.geteuid() != 0:
-        print("membrane tests: requesting sudo for workload cgroup setup and cleanup", file=sys.stderr, flush=True)
-        # Authenticate after the build, in the foreground before workers
-        # redirect I/O. Native workers retain this terminal via start_process().
-        try:
-            subprocess.run(["sudo", "-v"], check=True)
-        except (OSError, subprocess.CalledProcessError) as error:
-            print(f"FAIL host sudo authentication: {error}", file=sys.stderr)
-            return 1
 
     # Home is shared by Colima, whereas macOS /private/tmp need not be.
     artifacts = Path.home() / ".membrane/tmp"

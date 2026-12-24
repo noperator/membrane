@@ -41,3 +41,44 @@ func TestCheckSysboxServices(t *testing.T) {
 		})
 	}
 }
+
+// A failed or ambiguous read must never authorize detaching enforcement.
+func TestWorkloadEmptyRequiresValidEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cgroup.events")
+	reject := func() {
+		t.Helper()
+		if empty, err := workloadEmpty(dir); empty || err == nil {
+			t.Fatalf("accepted invalid cgroup state: empty=%v err=%v", empty, err)
+		}
+	}
+	reject() // missing
+	for _, data := range []string{
+		"", "frozen 0\n", "populated\n", "populated 2\n", "populated 0 extra\n",
+		"populated 0\npopulated 0\n", "populated 0\npopulated 1\n",
+		"populated 0\nfrozen 2\n", "populated 0\nnew_counter ?\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reject()
+	}
+	// New counters and field ordering must not prevent a verified drain.
+	for value, wantEmpty := range map[string]bool{"0": true, "1": false} {
+		data := "frozen 0\npopulated " + value + "\nnew_counter 42\n"
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if empty, err := workloadEmpty(dir); err != nil || empty != wantEmpty {
+			t.Fatalf("events %q: empty=%v err=%v", data, empty, err)
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// A directory produces a read error even when tests run as root.
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	reject()
+}

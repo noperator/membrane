@@ -61,6 +61,73 @@ After=sysbox.service'
     info "Colima Docker startup pulls in Sysbox before starting containers."
 }
 
+# Run in a subshell so the EXIT trap covers only this installation.
+install_cgroup_sudoers() (
+    [[ "${MEMBRANE_COLIMA:-0}" != 1 ]] || return 0
+    local uid=$UID login=()
+    if (( uid == 0 )); then
+        uid=${SUDO_UID:-0}
+        [[ "$uid" =~ ^[0-9]+$ ]] || error "Invalid SUDO_UID."
+        [[ "$uid" != 0 ]] || return 0
+        login=(sudo -u "#$uid" --)
+    fi
+    local version
+    version=$(LC_ALL=C /usr/bin/sudo -V)
+    [[ "$version" =~ ^Sudo\ version\ ([0-9.]+) ]] &&
+        dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.9.10 ||
+        error "Membrane requires sudo 1.9.10 or newer with sudoers argument regex support."
+
+    local dest=/etc/sudoers.d/membrane-$uid marker="# Managed by Membrane for UID $uid"
+    local tmp cleanup=() stem="membraneu${uid}s[0123456789abcdef]{16}" name published=0
+    sudo visudo -c -q || error "Fix the existing sudoers configuration before installing Membrane."
+    tmp=$(sudo mktemp "/etc/sudoers.d/.membrane-$uid.XXXXXXXX")
+    trap '
+        if (( ${#cleanup[@]} )); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
+        if (( published )); then
+            if sudo test -e "$tmp.old"; then sudo mv -fT "$tmp.old" "$dest"; else sudo rm -f "$dest"; fi
+            warn "Cgroup authorization failed. Check sudoers include order and local policy."
+        fi
+        sudo rm -f "$tmp" "$tmp.old"
+    ' EXIT
+    sudo tee "$tmp" >/dev/null <<EOF
+$marker
+#$uid ALL=(root:root) NOPASSWD: NOSETENV: \\
+    /usr/bin/systemctl ^start ${stem}[.]slice$, \\
+    /usr/bin/systemctl ^stop ${stem}[.]slice$, \\
+    /usr/bin/mkdir ^/sys/fs/cgroup/${stem}$, \\
+    /usr/bin/rmdir ^/sys/fs/cgroup/${stem}$, \\
+    /usr/bin/tee ^/sys/fs/cgroup/${stem}([.]slice)?/cgroup[.]kill$
+EOF
+    sudo chown root:root "$tmp"
+    sudo chmod 0440 "$tmp"
+    sudo visudo -csf "$tmp" || error "Invalid Membrane sudoers rules."
+    if sudo test -e "$dest" || sudo test -L "$dest"; then
+        ! sudo test -L "$dest" && sudo test -f "$dest" && [[ $(sudo head -n1 "$dest") == "$marker" ]] ||
+            error "Refusing to replace unmanaged $dest."
+        sudo ln "$dest" "$tmp.old"
+    fi
+    published=1
+    sudo mv -fT "$tmp" "$dest"
+    sudo visudo -c -q
+
+    # Exercise both grants as the caller, ignoring even a warm sudo ticket.
+    name=$(od -An -N8 -tx1 /dev/urandom | tr -d ' ')
+    name="membraneu${uid}s$name"
+    local as_root=("${login[@]}" /usr/bin/sudo -kn --)
+    "${as_root[@]}" /usr/bin/mkdir "/sys/fs/cgroup/$name"
+    cleanup=(/usr/bin/rmdir "/sys/fs/cgroup/$name")
+    "${as_root[@]}" /usr/bin/tee "/sys/fs/cgroup/$name/cgroup.kill" >/dev/null <<<1
+    "${as_root[@]}" "${cleanup[@]}"
+    cleanup=()
+    "${as_root[@]}" /usr/bin/systemctl start "$name.slice"
+    cleanup=(/usr/bin/systemctl stop "$name.slice")
+    "${as_root[@]}" /usr/bin/tee "/sys/fs/cgroup/$name.slice/cgroup.kill" >/dev/null <<<1
+    "${as_root[@]}" "${cleanup[@]}"
+    cleanup=()
+    published=0
+    info "Verified noninteractive cgroup authorization in $dest."
+)
+
 # Allow the setup helpers to be exercised against fixture commands without
 # running package installation or smoke tests.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return; fi
@@ -172,6 +239,7 @@ fi
 enable_sysbox
 configure_colima_sysbox
 runtime_registered "sysbox-runc" || error "Sysbox services are active but sysbox-runc is not registered with Docker."
+install_cgroup_sudoers
 info "Running smoke tests..."
 
 # Test 1: basic startup
