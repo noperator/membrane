@@ -12,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -48,6 +49,13 @@ func loadFilesystemPolicy(ctx context.Context, cgroupPath, rootsPath string, ent
 	spec, err := loadPolicy()
 	if err != nil {
 		return nil, fmt.Errorf("read filesystem policy BPF: %w", err)
+	}
+	kernel, err := btf.LoadKernelSpec()
+	if err != nil {
+		return nil, fmt.Errorf("read kernel BTF for mandatory inode_setattr hook: %w", err)
+	}
+	if err := selectPolicySetattr(spec, kernel); err != nil {
+		return nil, err
 	}
 	objects, err := ebpf.NewCollection(spec)
 	if err != nil {
@@ -152,4 +160,46 @@ func loadFilesystemPolicy(ctx context.Context, cgroupPath, rootsPath string, ent
 	}
 
 	return closePolicy, nil
+}
+
+// Hook arguments are not CO-RE field relocations. Inspect the actual prototype
+// rather than guessing from a kernel version, which misses distro backports.
+func selectPolicySetattr(spec *ebpf.CollectionSpec, kernel *btf.Spec) error {
+	var hook *btf.Func
+	if err := kernel.TypeByName("bpf_lsm_inode_setattr", &hook); err != nil {
+		return fmt.Errorf("find mandatory inode_setattr hook: %w", err)
+	}
+	prototype, ok := hook.Type.(*btf.FuncProto)
+	if !ok {
+		return fmt.Errorf("inode_setattr hook has no function prototype")
+	}
+	want := []string{"dentry", "iattr"}
+	unused := "policy_inode_setattr_idmap"
+	if len(prototype.Params) == 3 {
+		want = []string{"mnt_idmap", "dentry", "iattr"}
+		unused = "policy_inode_setattr"
+	}
+	if len(prototype.Params) != len(want) {
+		return fmt.Errorf("unsupported inode_setattr hook: expected 2 or 3 arguments, got %d", len(prototype.Params))
+	}
+	result, ok := btf.UnderlyingType(prototype.Return).(*btf.Int)
+	if !ok || result.Size != 4 || result.Encoding != btf.Signed {
+		return fmt.Errorf("unsupported inode_setattr return type: expected signed 32-bit int")
+	}
+	for i, name := range want {
+		var structure *btf.Struct
+		if pointer, ok := btf.UnderlyingType(prototype.Params[i].Type).(*btf.Pointer); ok {
+			structure, _ = btf.UnderlyingType(pointer.Target).(*btf.Struct)
+		}
+		if structure == nil || structure.Name != name {
+			return fmt.Errorf("unsupported inode_setattr argument %d: expected pointer to struct %s", i+1, name)
+		}
+	}
+	for _, name := range []string{"policy_inode_setattr", "policy_inode_setattr_idmap"} {
+		if spec.Programs[name] == nil {
+			return fmt.Errorf("missing mandatory policy program %s", name)
+		}
+	}
+	delete(spec.Programs, unused)
+	return nil
 }

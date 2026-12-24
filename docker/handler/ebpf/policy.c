@@ -116,11 +116,23 @@ int BPF_PROG(policy_file_truncate, struct file *file, int ret) {
     return inode_mode(file->f_inode) ? -EACCES : 0;
 }
 
-SEC("lsm/inode_setattr")
-int BPF_PROG(policy_inode_setattr, struct dentry *dentry, struct iattr *attr, int ret) {
+static __always_inline int setattr_policy(struct dentry *dentry, int ret) {
     if (ret || !in_session())
         return ret;
     return inode_mode(dentry->d_inode) ? -EACCES : 0;
+}
+
+// Select exactly one signature from the running kernel's BTF before loading.
+// Older kernels (including 6.8) have no leading mount-idmap argument.
+SEC("lsm/inode_setattr")
+int BPF_PROG(policy_inode_setattr, struct dentry *dentry, struct iattr *attr, int ret) {
+    return setattr_policy(dentry, ret);
+}
+
+SEC("lsm/inode_setattr")
+int BPF_PROG(policy_inode_setattr_idmap, struct mnt_idmap *idmap,
+             struct dentry *dentry, struct iattr *attr, int ret) {
+    return setattr_policy(dentry, ret);
 }
 
 SEC("lsm/inode_setxattr")
