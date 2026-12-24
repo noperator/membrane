@@ -2238,7 +2238,7 @@ print('trust-probe-ok', flush=True)
     result = membrane(ctx, probe('expanded'), cwd=workspace, options=options)
     check(ctx, 'workspace config' not in result.stderr, '39 unchanged version loads without TTY, including with no-global-config')
 
-    # Observe merged rules and unchanged scalar behavior in a live session.
+    # A trusted workspace can override DNS, but only global config sets ssl_insecure.
     with Session(ctx, workspace, ['bash', '-c', 'touch ready; while [ ! -f continue ]; do sleep .1; done'],
                  options=['--no-trace', '--no-global-config=false', *options]) as session:
         session.wait_for('ready')
@@ -2247,9 +2247,9 @@ print('trust-probe-ok', flush=True)
                                      'cat', '/etc/membrane/network-rules.json']).stdout)
         check(ctx, [r['cidr'] for r in rules['allow']] == ['192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24']
               and [r['cidr'] for r in rules['deny']] == ['192.0.2.128/25', '198.51.100.128/25']
-              and 'MEMBRANE_DNS_RESOLVER=9.9.9.9' in handler['Config']['Env']
+              and 'MEMBRANE_DNS_RESOLVER=8.8.8.8' in handler['Config']['Env']
               and 'MEMBRANE_SSL_INSECURE=true' in handler['Config']['Env'],
-              '39 trusted list merging and global scalar behavior preserved')
+              '39 merged rules, trusted workspace DNS and global ssl_insecure')
         session.release()
         session.wait()
 
