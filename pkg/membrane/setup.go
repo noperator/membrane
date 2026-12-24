@@ -166,15 +166,43 @@ func remoteCommit() (string, error) {
 
 // update does a git pull in repoDir.
 func update(repoDir string) error {
+	// Record the rebuild outside the checkout before pulling. Setup can be
+	// interrupted after Git advances while both old Docker tags still exist.
+	pending := repoDir + ".rebuild"
+	mkdirErr := os.Mkdir(pending, 0700)
+	if mkdirErr != nil && !os.IsExist(mkdirErr) {
+		return mkdirErr
+	}
 	cmd := exec.Command("git", "-C", repoDir, "pull", "--ff-only")
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	err := cmd.Run()
+	if err != nil && mkdirErr == nil {
+		_ = os.Remove(pending)
+	}
+	return err
 }
 
-// ensureImages checks if both membrane Docker images exist locally.
-// Builds any that are missing from repoDir.
+// ensureImages finishes pending updates, otherwise building only missing images.
 func ensureImages(repoDir string) error {
+	pending := repoDir + ".rebuild"
+	info, err := os.Lstat(pending)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && !info.IsDir() {
+		return fmt.Errorf("expected rebuild marker directory at %s", pending)
+	}
+	if err == nil && onMain(repoDir) {
+		if err := buildImages(repoDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: image rebuild failed, will retry: %v\n", err)
+		} else if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
+			return err
+		} else {
+			return nil
+		}
+	}
+
 	candidates := []struct{ name, context string }{
 		{agentImageName, "docker/agent"},
 		{handlerImageName, "docker/handler"},

@@ -21,21 +21,39 @@ func sessionCgroupPath(s sessionNames) string {
 	return cgroupRoot + "/" + strings.TrimPrefix(s.cgroupParent, "/")
 }
 
-func runCgroupCommand(ctx context.Context, input string, args ...string) error {
-	hint := ""
-	if runtime.GOOS == "darwin" {
-		args = append([]string{"colima", "ssh", "--profile", "membrane", "--", "sudo", "-n", "--"}, args...)
-	} else {
-		args[0] = "/usr/bin/" + args[0]
-		if os.Geteuid() != 0 {
-			// Ignore cached credentials so missing authorization always fails immediately.
-			args = append([]string{"/usr/bin/sudo", "-kn", "--"}, args...)
-			hint = " (check sudoers authorization with bash ~/.membrane/src/scripts/install-linux.sh)"
-		}
+const cgroupHelper = "/usr/libexec/membrane-cgroup"
+
+func runCgroupCommand(ctx context.Context, s sessionNames, op string) error {
+	driver := "cgroupfs"
+	if strings.HasSuffix(s.cgroupParent, ".slice") {
+		driver = "systemd"
 	}
-	cmd := cgroupExec(ctx, args[0], args[1:]...)
-	if input != "" {
-		cmd.Stdin = strings.NewReader(input)
+	var cmd *exec.Cmd
+	hint := ""
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		// Ignore cached credentials so missing authorization fails immediately.
+		cmd = cgroupExec(ctx, "/usr/bin/sudo", "-kn", "--", cgroupHelper, driver, op, s.id)
+		hint = " (check sudoers authorization with bash ~/.membrane/src/scripts/install-linux.sh)"
+	} else {
+		// Direct root and the dedicated Colima VM need no installed helper.
+		var args []string
+		switch {
+		case op == "kill":
+			args = []string{"/usr/bin/tee", sessionCgroupPath(s) + "/cgroup.kill"}
+		case driver == "systemd":
+			args = []string{"/usr/bin/systemctl", op, s.cgroupParent}
+		case op == "start":
+			args = []string{"/usr/bin/mkdir", sessionCgroupPath(s)}
+		default:
+			args = []string{"/usr/bin/rmdir", sessionCgroupPath(s)}
+		}
+		if runtime.GOOS == "darwin" {
+			args = append([]string{"colima", "ssh", "--profile", "membrane", "--", "sudo", "-n", "--"}, args...)
+		}
+		cmd = cgroupExec(ctx, args[0], args[1:]...)
+		if op == "kill" {
+			cmd.Stdin = strings.NewReader("1\n")
+		}
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%s: %w%s", strings.TrimSpace(string(out)), err, hint)
@@ -89,8 +107,10 @@ echo 1 > "$1/cgroup.kill"
 while grep -q '^populated 1$' "$1/cgroup.events"; do sleep 0.05; done
 grep -q '^populated 0$' "$1/cgroup.events"
 `
-		if err := runCgroupCommand(ctx, script, "sh", "-seu", "--", path); err != nil {
-			return fmt.Errorf("kill and drain workload subtree: %w", err)
+		cmd := exec.CommandContext(ctx, "colima", "ssh", "--profile", "membrane", "--", "sudo", "-n", "--", "sh", "-seu", "--", path)
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("kill and drain workload subtree: %s: %w", out, err)
 		}
 		return nil
 	}
@@ -100,7 +120,7 @@ grep -q '^populated 0$' "$1/cgroup.events"
 	if empty, _ := workloadEmpty(path); empty {
 		return nil
 	}
-	if err := runCgroupCommand(ctx, "1\n", "tee", path+"/cgroup.kill"); err != nil {
+	if err := runCgroupCommand(ctx, s, "kill"); err != nil {
 		return fmt.Errorf("kill workload subtree: %w", err)
 	}
 	for {

@@ -71,61 +71,67 @@ install_cgroup_sudoers() (
         [[ "$uid" != 0 ]] || return 0
         login=(sudo -u "#$uid" --)
     fi
-    local version
-    version=$(LC_ALL=C /usr/bin/sudo -V)
-    if [[ ! "$version" =~ ^Sudo\ version\ ([0-9.]+) ]] ||
-        ! dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.9.10; then
-        error "Membrane requires sudo 1.9.10 or newer with sudoers argument regex support."
+    local helper=/usr/libexec/membrane-cgroup dest=/etc/sudoers.d/membrane-$uid
+    local marker="# Managed by Membrane for UID $uid" dir mode
+    for dir in / /usr /usr/libexec /etc /etc/sudoers.d; do
+        [[ -d $dir && ! -L $dir && $(stat -c %u "$dir") == 0 ]] || error "Expected a root-owned directory at $dir."
+        mode=$(stat -c %a "$dir")
+        (((8#$mode & 022) == 0)) || error "Unsafe write permissions on $dir."
+    done
+    if sudo test -e "$helper" || sudo test -L "$helper"; then
+        ! sudo test -L "$helper" && sudo test -f "$helper" && [[ $(sudo sed -n '2p' "$helper") == '# Membrane cgroup control' ]] ||
+            error "Refusing to replace unmanaged $helper."
     fi
-
-    local dest=/etc/sudoers.d/membrane-$uid marker="# Managed by Membrane for UID $uid"
-    local tmp cleanup=() stem="membraneu${uid}s[0123456789abcdef]{16}" name published=0
-    sudo visudo -c -q || error "Fix the existing sudoers configuration before installing Membrane."
-    tmp=$(sudo mktemp "/etc/sudoers.d/.membrane-$uid.XXXXXXXX")
-    trap '
-        if ((${#cleanup[@]})); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
-        if [[ $published == 1 ]]; then
-            if sudo test -e "$tmp.old"; then sudo mv -fT "$tmp.old" "$dest"; else sudo rm -f "$dest"; fi
-            warn "Cgroup authorization failed. Check sudoers include order and local policy."
-        fi
-        sudo rm -f "$tmp" "$tmp.old"
-    ' EXIT
-    sudo tee "$tmp" >/dev/null <<EOF
-$marker
-#$uid ALL=(root:root) NOPASSWD: NOSETENV: \\
-    /usr/bin/systemctl ^start ${stem}[.]slice$, \\
-    /usr/bin/systemctl ^stop ${stem}[.]slice$, \\
-    /usr/bin/mkdir ^/sys/fs/cgroup/${stem}$, \\
-    /usr/bin/rmdir ^/sys/fs/cgroup/${stem}$, \\
-    /usr/bin/tee ^/sys/fs/cgroup/${stem}([.]slice)?/cgroup[.]kill$
-EOF
-    sudo chown root:root "$tmp"
-    sudo chmod 0440 "$tmp"
-    sudo visudo -csf "$tmp" || error "Invalid Membrane sudoers rules."
     if sudo test -e "$dest" || sudo test -L "$dest"; then
         ! sudo test -L "$dest" && sudo test -f "$dest" && [[ $(sudo head -n1 "$dest") == "$marker" ]] ||
             error "Refusing to replace unmanaged $dest."
-        sudo ln "$dest" "$tmp.old"
     fi
-    published=1
-    sudo mv -fT "$tmp" "$dest"
-    sudo visudo -c -q
 
-    # Exercise both grants as the caller, ignoring even a warm sudo ticket.
-    name=$(od -An -N8 -tx1 /dev/urandom | tr -d ' ')
-    name="membraneu${uid}s$name"
-    local as_root=("${login[@]}" /usr/bin/sudo -kn --)
-    "${as_root[@]}" /usr/bin/mkdir "/sys/fs/cgroup/$name"
-    cleanup=(/usr/bin/rmdir "/sys/fs/cgroup/$name")
-    "${as_root[@]}" /usr/bin/tee "/sys/fs/cgroup/$name/cgroup.kill" >/dev/null <<<1
-    "${as_root[@]}" "${cleanup[@]}"
-    cleanup=()
-    "${as_root[@]}" /usr/bin/systemctl start "$name.slice"
-    cleanup=(/usr/bin/systemctl stop "$name.slice")
-    "${as_root[@]}" /usr/bin/tee "/sys/fs/cgroup/$name.slice/cgroup.kill" >/dev/null <<<1
-    "${as_root[@]}" "${cleanup[@]}"
-    cleanup=()
-    published=0
+    # Stage on each destination filesystem. Keep the previous files until
+    # both drivers have worked under the intended account.
+    local tmp grant="" cleanup=() published=() file backup
+    tmp=$(sudo mktemp /usr/libexec/.membrane-XXXXXXXX)
+    trap '
+        if ((${#cleanup[@]})); then sudo "${cleanup[@]}" || warn "Check verification cgroup $name."; fi
+        for file in "${published[@]}"; do
+            if [[ $file == "$dest" ]]; then backup=$grant.old; else backup=$tmp.old; fi
+            if sudo test -e "$backup"; then sudo mv -fT "$backup" "$file"; else sudo rm -f "$file"; fi
+        done
+        sudo rm -f "$tmp" "$tmp.old"
+        if [[ -n $grant ]]; then sudo rm -f "$grant" "$grant.old"; fi
+    ' EXIT
+    grant=$(sudo mktemp "/etc/sudoers.d/.membrane-$uid.XXXXXXXX")
+    sudo install -o root -g root -m 0755 "$SCRIPT_DIR/membrane-cgroup" "$tmp"
+    sudo tee "$grant" >/dev/null <<RULE
+$marker
+#$uid ALL=(root:root) NOPASSWD: NOSETENV: $helper
+RULE
+    sudo chown root:root "$grant"
+    sudo chmod 0440 "$grant"
+    sudo visudo -c -f "$grant" || error "Invalid Membrane sudoers rule."
+    if sudo test -f "$helper"; then sudo ln "$helper" "$tmp.old"; fi
+    if sudo test -f "$dest"; then sudo ln "$dest" "$grant.old"; fi
+    published=("$helper")
+    sudo mv -fT "$tmp" "$helper"
+    published=("$dest" "$helper")
+    sudo mv -fT "$grant" "$dest"
+    sudo visudo -c >/dev/null || error "Check sudoers configuration and include order."
+
+    local id name driver as_root=("${login[@]}" /usr/bin/sudo -kn -- "$helper")
+    id=$(od -An -N8 -tx1 /dev/urandom | tr -d ' ')
+    name="membraneu${uid}s$id"
+    for driver in cgroupfs systemd; do
+        "${as_root[@]}" "$driver" start "$id" || error "Cannot start $driver cgroup. Check sudoers authorization for UID $uid."
+        if [[ $driver == systemd ]]; then
+            cleanup=(/usr/bin/systemctl stop "$name.slice")
+        else
+            cleanup=(/usr/bin/rmdir "/sys/fs/cgroup/$name")
+        fi
+        "${as_root[@]}" "$driver" kill "$id" || error "Cannot terminate $driver cgroup."
+        "${as_root[@]}" "$driver" stop "$id" || error "Cannot remove $driver cgroup."
+        cleanup=()
+    done
+    published=()
     info "Verified noninteractive cgroup authorization in $dest."
 )
 
@@ -146,6 +152,7 @@ command -v python3 &>/dev/null || error "python3 is required for kernel/boot con
 ARCH=$(dpkg --print-architecture) # amd64 or arm64
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+install_cgroup_sudoers
 sudo env MEMBRANE_CONFIGURE_BPF_LSM="${MEMBRANE_CONFIGURE_BPF_LSM:-0}" \
     python3 "$SCRIPT_DIR/setup-bpf-lsm.py"
 
@@ -240,7 +247,6 @@ fi
 enable_sysbox
 configure_colima_sysbox
 runtime_registered "sysbox-runc" || error "Sysbox services are active but sysbox-runc is not registered with Docker."
-install_cgroup_sudoers
 info "Running smoke tests..."
 
 # Test 1: basic startup

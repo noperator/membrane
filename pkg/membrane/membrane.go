@@ -38,6 +38,12 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 
+	// Dependency setup may need installer files from the update.
+	if !noUpdate && onMain(repoDir) {
+		if err := checkAndUpdate(repoDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
+		}
+	}
 	if err := ensureDeps(repoDir); err != nil {
 		return err
 	}
@@ -48,12 +54,6 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 	membraneDir := filepath.Join(home, ".membrane")
 
-	if !noUpdate {
-		if err := checkAndUpdate(repoDir); err != nil {
-			// Non-fatal: warn and continue.
-			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
-		}
-	}
 	// Initialize from the available repository, preserving user edits on updates.
 	if err := writeDefaultFiles(membraneDir); err != nil {
 		return err
@@ -240,13 +240,13 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	return runAgent(ctx, s, args)
 }
 
-func checkAndUpdate(repoDir string) error {
-	// Skip update if not on main (e.g. src is a symlink to a dev working dir).
+// The managed checkout may be a symlink to a development branch.
+func onMain(repoDir string) bool {
 	branchOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD").Output()
-	if err != nil || strings.TrimSpace(string(branchOut)) != "main" {
-		return nil
-	}
+	return err == nil && strings.TrimSpace(string(branchOut)) == "main"
+}
 
+func checkAndUpdate(repoDir string) error {
 	remote, err := remoteCommit()
 	if err != nil {
 		return err
@@ -273,9 +273,5 @@ func checkAndUpdate(repoDir string) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "Updating to %s...\n", remote[:7])
-	if err := update(repoDir); err != nil {
-		return err
-	}
-
-	return buildImages(repoDir)
+	return update(repoDir)
 }

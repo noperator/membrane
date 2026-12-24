@@ -215,10 +215,10 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 			cgroupRoot = dir
 			cgroupExec = func(ctx context.Context, program string, args ...string) *exec.Cmd {
 				if os.Geteuid() != 0 {
-					if program != "/usr/bin/sudo" || len(args) < 3 || !slices.Equal(args[:2], []string{"-kn", "--"}) {
+					if program != "/usr/bin/sudo" || len(args) != 6 || !slices.Equal(args[:4], []string{"-kn", "--", "/usr/libexec/membrane-cgroup", driver}) || args[5] != "0123456789abcdef" {
 						t.Fatalf("unexpected privileged invocation: %s %q", program, args)
 					}
-					program, args = args[2], args[3:]
+					program, args = args[4], nil
 				}
 				return exec.CommandContext(ctx, "host", append([]string{program}, args...)...)
 			}
@@ -226,13 +226,13 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 set -eu
 if [ "$MODE" = unauthorized ]; then echo denied >&2; exit 1; fi
 case "$*" in
-  "/usr/bin/mkdir $TEST_CGROUP"|"/usr/bin/systemctl start ${TEST_CGROUP##*/}")
+  start|"/usr/bin/mkdir $TEST_CGROUP"|"/usr/bin/systemctl start ${TEST_CGROUP##*/}")
     mkdir "$TEST_CGROUP"
     echo 'populated 0' > "$TEST_CGROUP/cgroup.events" ;;
-  "/usr/bin/rmdir $TEST_CGROUP"|"/usr/bin/systemctl stop ${TEST_CGROUP##*/}")
+  stop|"/usr/bin/rmdir $TEST_CGROUP"|"/usr/bin/systemctl stop ${TEST_CGROUP##*/}")
     echo remove-cgroup >> "$TEST_ROOT/calls" ;;
-  "/usr/bin/tee $TEST_CGROUP/cgroup.kill")
-    read -r value && [ "$value" = 1 ] || exit 98
+  kill|"/usr/bin/tee $TEST_CGROUP/cgroup.kill")
+    if [ "$1" != kill ]; then read -r value && [ "$value" = 1 ] || exit 98; fi
     echo kill-and-drain >> "$TEST_ROOT/calls"
     if [ "$MODE" = kill-failure ]; then exit 1; fi
     if [ "$MODE" = drain-failure ]; then echo invalid; else echo 'populated 0'; fi > "$TEST_CGROUP/cgroup.events" ;;

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 // ensureDeps checks that all required dependencies are installed,
@@ -100,11 +102,41 @@ func ensureDepsLinux(repoDir string) error {
 		}
 	}
 
-	// Phase 3: Configuration and backing services
+	// Check for partial installations even when Sysbox was installed independently.
+	if os.Geteuid() != 0 {
+		grant := fmt.Sprintf("/etc/sudoers.d/membrane-%d", os.Getuid())
+		if err := checkCgroupSetup(cgroupHelper, grant); err != nil {
+			// Updates can be disabled or fail while the checkout is still old.
+			if _, statErr := os.Stat(filepath.Join(repoDir, "scripts/membrane-cgroup")); statErr != nil {
+				return fmt.Errorf("%w; update the Membrane checkout at %s before running scripts/install-linux.sh", err, repoDir)
+			}
+			if err := offerInstall(err.Error(), "scripts/install-linux.sh", repoDir); err != nil {
+				return err
+			}
+			if err := checkCgroupSetup(cgroupHelper, grant); err != nil {
+				return fmt.Errorf("incomplete Linux setup: %w", err)
+			}
+			return checkSysbox()
+		}
+	}
 	if err := checkSysbox(); err != nil {
 		return offerInstall(err.Error(), "scripts/install-linux.sh", repoDir)
 	}
 
+	return nil
+}
+
+func checkCgroupSetup(helper, grant string) error {
+	info, err := os.Stat(helper)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o005 != 0o005 {
+		return fmt.Errorf("missing or unusable cgroup helper %s", helper)
+	}
+	// Some administrators restrict traversal of sudoers.d. Leave the
+	// effective permission check to the actual noninteractive invocation.
+	info, err = os.Stat(grant)
+	if !os.IsPermission(err) && (err != nil || !info.Mode().IsRegular()) {
+		return fmt.Errorf("missing or unusable cgroup authorization %s", grant)
+	}
 	return nil
 }
 
@@ -161,8 +193,10 @@ func checkSysbox() error {
 func offerInstall(problem, script, repoDir string) error {
 	scriptPath := filepath.Join(repoDir, script)
 	if _, err := os.Stat(scriptPath); err != nil {
-		return fmt.Errorf("%s\nInstall script not found at %s — try: git clone https://github.com/noperator/membrane",
-			problem, scriptPath)
+		return fmt.Errorf("%s; install script unavailable at %s — update the Membrane checkout at %s", problem, scriptPath, repoDir)
+	}
+	if script == "scripts/install-linux.sh" && os.Geteuid() != 0 && !term.IsTerminal(int(os.Stdin.Fd())) {
+		return fmt.Errorf("%s; run bash %s", problem, scriptPath)
 	}
 
 	fmt.Fprintf(os.Stderr, "%s\nRun %s to fix this? [y/N] ", problem, script)

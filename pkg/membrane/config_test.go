@@ -3,11 +3,13 @@ package membrane
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/creack/pty/v2"
@@ -215,6 +217,62 @@ func TestWriteDefaultFilesRejectsUnusableLinks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An upgraded CLI needs the new installer before dependency setup. Declining
+// setup must leave both existing image tags due for rebuild on the next run.
+func TestUpdateBeforeDependencySetup(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, ".membrane", "src")
+	for _, dir := range []string{".git", "scripts"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home) // No Docker or Colima until setup completes.
+	t.Setenv("DOCKER_CONTEXT", "")
+	stdin, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldClient, oldStdin := http.DefaultClient, os.Stdin
+	t.Cleanup(func() {
+		http.DefaultClient, os.Stdin = oldClient, oldStdin
+		_ = stdin.Close()
+	})
+	http.DefaultClient = &http.Client{Transport: http.NewFileTransportFS(fstest.MapFS{
+		"repos/noperator/membrane/commits/main": {Data: []byte(`{"sha":"abcdef1234"}`)},
+	})}
+	os.Stdin = stdin
+	hostFixtureCommand(t, home, "git", `
+case "$3 $4" in
+  "rev-parse --abbrev-ref") echo main ;;
+  "rev-parse HEAD") echo 1234567890 ;;
+  "status --porcelain") ;;
+  "pull --ff-only") : > "$2/scripts/install-linux.sh"; : > "$2/scripts/install-macos.sh" ;;
+  *) exit 99 ;;
+esac`)
+	err = Run(false, false, false, "", "", nil, CLIOverrides{})
+	if err == nil || (!strings.Contains(err.Error(), "dependency check failed") && !strings.Contains(err.Error(), "run bash")) {
+		t.Fatalf("expected setup offer from updated checkout, got %v", err)
+	}
+
+	hostFixtureCommand(t, home, "docker", `
+case "$1" in
+  images) echo stale-image ;;
+  build) echo "$3" >> "$HOME/builds" ;;
+  *) exit 99 ;;
+esac`)
+	for range 2 {
+		if err := ensureImages(repo); err != nil {
+			t.Fatal(err)
+		}
+	}
+	builds, err := os.ReadFile(filepath.Join(home, "builds"))
+	if err != nil || strings.Count(string(builds), agentImageName) != 1 || strings.Count(string(builds), handlerImageName) != 1 {
+		t.Fatalf("expected exactly one rebuild of each image, got %q (%v)", builds, err)
 	}
 }
 

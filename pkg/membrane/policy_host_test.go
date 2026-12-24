@@ -82,3 +82,41 @@ func TestWorkloadEmptyRequiresValidEvents(t *testing.T) {
 	}
 	reject()
 }
+
+// A previously installed Sysbox or regex grant alone cannot run the helper.
+// Restricted sudoers.d traversal must not cause repeated installation offers.
+func TestCgroupSetup(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "membrane-cgroup")
+	grant := filepath.Join(dir, "membrane-1000")
+	if err := os.WriteFile(grant, nil, 0440); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err == nil {
+		t.Fatal("accepted a grant without the helper")
+	}
+	if err := os.WriteFile(helper, nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(grant); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCgroupSetup(helper, grant); err == nil {
+		t.Fatal("accepted missing grant")
+	}
+	if os.Geteuid() != 0 {
+		private := filepath.Join(dir, "sudoers.d")
+		if err := os.Mkdir(private, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(private, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkCgroupSetup(helper, filepath.Join(private, "grant")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

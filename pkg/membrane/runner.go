@@ -112,26 +112,22 @@ func createSessionCgroup(ctx context.Context, s *sessionNames) (func() error, er
 			name = "membrane-" + s.id
 		}
 	}
-	var create, remove []string
 	switch layout[0] + " " + layout[1] {
 	case "2 cgroupfs":
 		s.cgroupParent = "/" + name
-		path := sessionCgroupPath(*s)
-		create, remove = []string{"mkdir", path}, []string{"rmdir", path}
 	case "2 systemd":
 		// A systemd slice without hyphens is at the root.
 		s.cgroupParent = name + ".slice"
-		create, remove = []string{"systemctl", "start", s.cgroupParent}, []string{"systemctl", "stop", s.cgroupParent}
 	default:
 		return cleanup, fmt.Errorf("Membrane requires cgroup v2 with cgroupfs or systemd; Docker reports %q", layout[0]+" "+layout[1])
 	}
 	cleanup = func() error {
-		if err := runCgroupCommand(context.Background(), "", remove...); err != nil {
+		if err := runCgroupCommand(context.Background(), *s, "stop"); err != nil {
 			return fmt.Errorf("remove session cgroup %s: %w", s.cgroupParent, err)
 		}
 		return nil
 	}
-	if err := runCgroupCommand(ctx, "", create...); err != nil {
+	if err := runCgroupCommand(ctx, *s, "start"); err != nil {
 		if ctx.Err() == nil {
 			// A failed mkdir may mean the path already belongs to someone else.
 			cleanup = func() error { return nil }
