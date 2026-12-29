@@ -22,6 +22,7 @@ type CLIOverrides struct {
 	Readonly    []string
 	Allow       []string // raw strings, parsed via ParseAllowEntry
 	Args        []string
+	NamePrefix  string
 	DNSResolver string
 }
 
@@ -87,6 +88,9 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 		}
 		cfg.Allow = append(cfg.Allow, rule)
 	}
+	if cli.NamePrefix != "" {
+		cfg.NamePrefix = cli.NamePrefix
+	}
 	if cli.DNSResolver != "" {
 		cfg.DNSResolver = cli.DNSResolver
 	}
@@ -100,7 +104,7 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 		return err
 	}
 
-	s, err := newSession(membraneDir)
+	s, err := newSession(membraneDir, cfg.NamePrefix)
 	if err != nil {
 		return err
 	}
@@ -130,7 +134,7 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 	// Resolve trace log path before starting session (needed for bind mount).
 	traceLogFile := traceLog
 	if trace && traceLogFile == "" {
-		traceLogFile = filepath.Join(s.logsDir, s.agentContainer+".jsonl.gz")
+		traceLogFile = filepath.Join(s.logsDir, agentImageName+"-"+s.id+".jsonl.gz")
 	}
 	if trace && !filepath.IsAbs(traceLogFile) {
 		traceLogFile, err = filepath.Abs(traceLogFile)

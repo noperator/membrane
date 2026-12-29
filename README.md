@@ -73,6 +73,7 @@ Config:
   -a, --allow stringArray      allow rule: hostname, IP, CIDR, or URL (repeatable)
       --arg stringArray        extra docker run argument (repeatable)
       --dns-resolver string    DNS resolver (overrides config file)
+      --name-prefix string     container name prefix
   -s, --sealed stringArray     sealed pattern (repeatable)
   -r, --readonly stringArray   readonly pattern (repeatable)
 ```
@@ -229,7 +230,7 @@ exec  ls: ls -lh blog.html
 Configuration is YAML and works at two levels:
 
 - **Global** (`~/.membrane/config.yaml`): Applies to every workspace. Written from the default template on first run. Edit this to set your additional mounts, persistence, baseline allow and deny lists, sealed patterns, and readonly patterns. `--no-global-config` skips this entire global configuration and otherwise relies on a local workspace configuration.
-- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. A nonempty workspace `dns_resolver` overrides the global value. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
+- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. Nonempty workspace values for `dns_resolver` and `name_prefix` override their global settings. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
 
 ```yaml
 # `mounts` selects additional existing directories at canonical host paths. The

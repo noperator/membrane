@@ -248,7 +248,7 @@ case "$1 $2" in
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;
 esac`)
-			s, err := newSession(filepath.Join(dir, ".membrane"))
+			s, err := newSession(filepath.Join(dir, ".membrane"), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -341,13 +341,24 @@ esac`)
 // survive another session's runtime cleanup without losing retained outputs.
 func TestSessionFilesIsolation(t *testing.T) {
 	dir := t.TempDir()
-	first, err := newSession(dir)
+	first, err := newSession(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newSession(dir)
+	second, err := newSession(dir, "app.1")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Prefixes identify containers only. Session resources keep their stable names.
+	if first.agentContainer != "membrane-agent-"+first.id || first.handlerContainer != "membrane-handler-"+first.id ||
+		second.agentContainer != "app.1-membrane-agent-"+second.id || second.handlerContainer != "app.1-membrane-handler-"+second.id ||
+		second.internalNetwork != "membrane-internal-"+second.id || filepath.Base(second.dir) != second.id {
+		t.Fatal("unexpected session names")
+	}
+	for _, prefix := range []string{"-bad", "a/b", "a b", ".bad", "x$"} {
+		if _, err := newSession(dir, prefix); err == nil {
+			t.Errorf("accepted prefix %q", prefix)
+		}
 	}
 	if first.id == second.id || first.dir == second.dir {
 		t.Fatal("sessions share an identity or directory")

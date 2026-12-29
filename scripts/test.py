@@ -760,11 +760,11 @@ def cgroup_names(session_id):
     return name, name + ".slice"
 
 
-def cleaned(ctx, session):
+def cleaned(ctx, session, prefix=""):
     host_prefix = ["colima", "ssh", "--profile", "membrane", "--"] if sys.platform == "darwin" else []
-    resources = (("container", "agent"), ("container", "handler"), ("network", "internal"),
-                 ("network", "external"), ("volume", "ca"))
-    check(ctx, all(run(ctx, ["docker", kind, "inspect", "membrane-" + name + "-" + session.id], expected=None).returncode != 0
+    resources = (("container", prefix + "membrane-agent"), ("container", prefix + "membrane-handler"),
+                 ("network", "membrane-internal"), ("network", "membrane-external"), ("volume", "membrane-ca"))
+    check(ctx, all(run(ctx, ["docker", kind, "inspect", name + "-" + session.id], expected=None).returncode != 0
               for kind, name in resources), session.directory.name + ": session Docker resources removed")
     check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", "/sys/fs/cgroup/" + name], expected=None).returncode == 0
               for name in cgroup_names(session.id)),
@@ -2341,12 +2341,14 @@ while not Path('continue').exists():
 """]
     with ExitStack() as stack:
         active = []
-        for name in ("output-a", "output-b"):
+        # A CLI prefix overrides the workspace without renaming the logs or shared resource types.
+        for name, prefix, options in (("output-a", "project-", []),
+                                      ("output-b", "cli.1-", ["--name-prefix=cli.1"])):
             directory = ctx.workdir / name
             directory.mkdir()
             (directory / "protected").write_text("fixture")
-            (directory / ".membrane.yaml").write_text("readonly: [protected]\n")
-            session = stack.enter_context(Session(ctx, directory, command))
+            (directory / ".membrane.yaml").write_text("readonly: [protected]\nname_prefix: project\n")
+            session = stack.enter_context(Session(ctx, directory, command, options=options))
             session.wait_for("ready")
             root = state / "sessions" / session.id
             for path in (root, root / "logs", root / "runtime"):
@@ -2356,7 +2358,8 @@ while not Path('continue').exists():
             check(ctx, all(any(p.startswith(prefix) for p in runtime_files) for prefix in
                            ("membrane-instructions-", "membrane-network-rules-", "membrane-policy-")),
                   name + ": generated inputs belong to the session")
-            agent = inspect(ctx, "membrane-agent-" + session.id)
+            agent = inspect(ctx, prefix + "membrane-agent-" + session.id)
+            inspect(ctx, prefix + "membrane-handler-" + session.id)
             check(ctx, all(m["Source"] not in (str(root), str(root.parent), str(root / "runtime"))
                            for m in agent["Mounts"]), name + ": session directories are not agent mounts")
             trace = root / "logs" / ("membrane-agent-" + session.id + ".jsonl.gz")
@@ -2373,10 +2376,10 @@ while not Path('continue').exists():
                   and session.process.poll() is None, name + ": trace events and diagnostics arrive live")
             check(ctx, all(p.stat().st_mode & 0o777 == 0o600 and p.stat().st_uid == os.getuid()
                            for p in (trace, log)), name + ": host owns private output files")
-            active.append((session, root, trace))
+            active.append((session, root, trace, prefix))
 
-        first, first_root, first_trace = active[0]
-        second, second_root, _ = active[1]
+        first, first_root, first_trace, _ = active[0]
+        second, second_root, _, _ = active[1]
         check(ctx, first.id != second.id, "concurrent sessions have distinct identities")
         first.release()
         first.wait()
@@ -2387,8 +2390,8 @@ while not Path('continue').exists():
         second.release()
         second.wait()
         check(ctx, first_trace.read_bytes() == retained, "later cleanup preserves earlier output")
-        for session, root, trace in active:
-            cleaned(ctx, session)
+        for session, root, trace, prefix in active:
+            cleaned(ctx, session, prefix)
             check(ctx, not (root / "runtime").exists(), "completed runtime removed")
             path = root / "logs" / ("membrane-handler-" + session.id + ".log.gz")
             with gzip.open(path, "rt") as stream:

@@ -17,6 +17,7 @@ import (
 )
 
 type config struct {
+	NamePrefix  string           `yaml:"name_prefix"`
 	DNSResolver string           `yaml:"dns_resolver"`
 	SSLInsecure bool             `yaml:"ssl_insecure"`
 	Sealed      []string         `yaml:"sealed"`
@@ -300,6 +301,9 @@ func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 			workspace, err := parseConfig(workspacePath, data)
 			if err != nil {
 				return nil, fmt.Errorf("load workspace config: %w", err)
+			}
+			if workspace.NamePrefix != "" {
+				base.NamePrefix = workspace.NamePrefix
 			}
 			if workspace.DNSResolver != "" {
 				base.DNSResolver = workspace.DNSResolver
