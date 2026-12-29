@@ -194,7 +194,7 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host command fixtures")
 	}
-	for _, mode := range []string{"network-only", "policy", "tracing", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
+	for _, mode := range []string{"network-only", "policy", "tracing", "old-addon", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -245,6 +245,7 @@ case "$1 $2" in
   'rm -f') if [ "$MODE" = rm-failure ]; then exit 1; fi ;;
   'container ls') if [ "$MODE" = rm-failure ]; then echo agent; fi ;;
   'run -d') printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
+  'exec handler') if [ "$MODE" = old-addon ] && [ "$3" = grep ]; then exit 1; fi ;;
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;
 esac`)
@@ -259,7 +260,21 @@ esac`)
 			if mode == "policy" {
 				policy = filepath.Join(dir, "policy.json")
 			}
-			cleanup, _, err := startSession(context.Background(), &s, &config{}, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			cfg := &config{}
+			// An already-installed handler may ignore glob denies even after reporting ready.
+			if mode == "old-addon" {
+				cfg, err = parseConfig("fixture", []byte(`deny: [{dest: example.org, http: [{paths: [!glob "/private/*"]}]}]`))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			cleanup, _, err := startSession(context.Background(), &s, cfg, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			if mode == "old-addon" {
+				if cleanupErr := cleanup(); cleanupErr != nil || err == nil || !strings.Contains(err.Error(), "rebuild membrane-handler") {
+					t.Fatalf("unsafe legacy handler startup: %v (cleanup %v)", err, cleanupErr)
+				}
+				return
+			}
 			if mode == "unauthorized" {
 				if err == nil || !strings.Contains(err.Error(), "denied") || (os.Geteuid() != 0 && !strings.Contains(err.Error(), "install-linux.sh")) {
 					t.Fatalf("missing setup diagnostic: %v", err)

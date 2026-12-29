@@ -222,13 +222,15 @@ allow:
   # --[ Code hosting
 
   # GitHub API, source, and artifact reads.
-  # HTTPS Git clone/fetch may need POST opt-in.
+  # HTTPS Git clone/fetch/pull only. Each * matches one unreserved segment.
   - dest: https://api.github.com
     http:
       - methods: [GET, HEAD]
   - dest: https://github.com
     http:
       - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
   - dest: https://codeload.github.com
     http:
       - methods: [GET, HEAD]

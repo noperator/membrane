@@ -2857,6 +2857,54 @@ print(count)
               '44 explanatory HTTP 403: ' + reason)
 
 
+# A failed push alone is inconclusive because GitHub can reject anonymous users
+# during discovery. Check the proxy's response to the write endpoint directly.
+def group_45(ctx):
+    config(ctx, """allow:
+  - dest: https://github.com
+    http:
+      - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
+  - dest: https://api.github.com
+    http:
+      - methods: [GET, HEAD]
+""")
+    membrane(ctx, ["bash", "-euc", r'''
+export GIT_TERMINAL_PROMPT=0
+repo=https://github.com/octocat/Hello-World
+for suffix in '' .git; do
+    dir=/tmp/clone$suffix
+    git clone --depth=1 "$repo$suffix" "$dir"
+    git -C "$dir" fetch origin
+    git -C "$dir" pull --ff-only
+    if git -C "$dir" push --dry-run origin HEAD; then exit 1; fi
+    curl -sS -X POST "$repo$suffix/git-receive-pack" | grep -q 'Blocked by Membrane'
+done
+curl -sS -X POST "$repo/issues" | grep -q 'Blocked by Membrane'
+curl -sS -X POST https://api.github.com/repos/octocat/Hello-World/actions/workflows/test/dispatches |
+    grep -q 'Blocked by Membrane'
+'''], timeout=240)
+    check(ctx, True, "45 GitHub smart HTTP reads work and unrelated POSTs are blocked")
+
+    # The redirected request must be checked again, including a relative
+    # deny under a broader absolute glob allow.
+    config(ctx, """allow:
+  - dest: https://httpbin.org
+    http:
+      - methods: [GET]
+        paths: [/redirect-to, !glob "/anything/*/read"]
+deny:
+  - dest: https://httpbin.org/anything
+    http:
+      - paths: [!glob "*/read"]
+""")
+    result = membrane(ctx, ["curl", "-sSL", "-m", "15", "-w", "%{num_redirects} %{http_code}",
+                            "https://httpbin.org/redirect-to?url=/anything/private/read"])
+    check(ctx, result.stdout.strip().endswith("1 403") and "matched a deny rule" in result.stdout,
+          "45 redirect target receives a fresh glob deny check")
+
+
 @dataclass(frozen=True)
 class TestGroup:
     description: str
@@ -2907,6 +2955,7 @@ GROUPS = {
     41: TestGroup("private agent state, nested mount precedence and failed-copy cleanup", group_41),
     42: TestGroup("live session persistence and interrupted workloads", group_42),
     44: TestGroup("absolute-form HTTP/1 rejection and explanatory HTTP responses", group_44),
+    45: TestGroup("strict HTTP path globs, GitHub smart HTTP and redirects", group_45),
 }
 
 

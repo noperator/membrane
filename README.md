@@ -341,6 +341,16 @@ allow:
     http:
       - methods: [GET]
 
+  # 11. Path glob: allow wildcard segments between slashes. In this case, it
+  # permits clone, fetch and pull without permitting push. Each * matches one
+  # nonempty segment of ASCII letters, digits or ._~- except for . and .. on
+  # their own.
+  - dest: https://github.com
+    http:
+      - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
+
 # Matching deny rules veto any allow rule.
 deny:
   - dest: https://github.com

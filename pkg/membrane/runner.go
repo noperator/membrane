@@ -368,6 +368,20 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 		time.Sleep(time.Second)
 	}
 
+	// An older addon silently treats a glob deny as a literal prefix.
+	needsGlobs := false
+	for _, network := range slices.Concat(cfg.Allow, cfg.Deny) {
+		for _, rule := range network.HTTP {
+			needsGlobs = needsGlobs || slices.ContainsFunc(rule.Paths, func(p PathRule) bool { return p.Glob })
+		}
+	}
+	if needsGlobs {
+		if err := exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
+			"grep", "-qx", "path-glob", "/tmp/mitmproxy-addon-loaded").Run(); err != nil {
+			return cleanup, "", fmt.Errorf("handler lacks HTTP path glob support; rebuild membrane-handler: %w", err)
+		}
+	}
+
 	out, err := exec.Command("docker", "inspect", "-f",
 		fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}",
 			s.internalNetwork),

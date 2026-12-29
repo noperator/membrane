@@ -1,6 +1,7 @@
 package membrane
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -574,8 +575,10 @@ func TestDenyConfig(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(home, ".membrane"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	global := "allow: ['*']\ndeny: [https://api.example.com/v1/]\n"
-	local := "allow: [api.example.com]\ndeny: [{dest: '*.example.com', ports: [443], http: [{methods: [GET, POST], paths: [v1, /v2]}]}]\n"
+	global := `allow: [{dest: https://example.org, http: [{paths: [!glob "/*/*/read", /v1]}]}]
+deny: [https://api.example.com/v1/]
+`
+	local := "allow: [api.example.com]\ndeny: [{dest: '*.example.com', ports: [443], http: [{methods: [GET, POST], paths: [v1, !glob \"*/read\"]}]}]\n"
 	for path, contents := range map[string]string{
 		filepath.Join(home, ".membrane/config.yaml"): global,
 		filepath.Join(workspace, ".membrane.yaml"):   local,
@@ -604,6 +607,23 @@ func TestDenyConfig(t *testing.T) {
 		if rule.Type != "host-pattern" || rule.Ports[0] != (portRule{443, "tcp"}) || len(rule.HTTP[0].Methods) != 2 || len(rule.HTTP[0].Paths) != 2 {
 			t.Fatalf("object deny: %+v", rule)
 		}
+		// Losing a glob tag during merging or serialization can silently disable a deny.
+		file, err := writeNetworkRulesFile(t.TempDir(), cfg.Allow, cfg.Deny)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var policy map[string][]NetworkRule
+		if err := json.Unmarshal(data, &policy); err != nil {
+			t.Fatal(err)
+		}
+		if policy["deny"][want-1].HTTP[0].Paths[1] != (PathRule{Path: "*/read", Glob: true}) ||
+			(!skip && !reflect.DeepEqual(policy["allow"][0].HTTP[0].Paths, []PathRule{{Path: "/*/*/read", Glob: true}, {Path: "/v1"}})) {
+			t.Fatalf("lost path semantics: %s", data)
+		}
 	}
 	for _, rules := range []string{"[example.com, 192.0.2.1, 192.0.2.0/24, '*', https://api.example.com/v1]", "[]", "null"} {
 		path := filepath.Join(workspace, "rules.yaml")
@@ -613,6 +633,32 @@ func TestDenyConfig(t *testing.T) {
 		cfg, err := loadConfigFile(path)
 		if err != nil || !reflect.DeepEqual(cfg.Allow, cfg.Deny) {
 			t.Fatalf("same grammar: cfg=%+v err=%v", cfg, err)
+		}
+	}
+}
+
+// A scalar method used to leave the method list empty, allowing any method
+// on the matching path instead of limiting the rule to the requested one.
+func TestGlobMethodConstraint(t *testing.T) {
+	data := `allow: [{dest: https://example.org, http: [{methods: POST, paths: [!glob "/*/read"]}]}]`
+	if _, err := parseConfig("fixture.yaml", []byte(data)); err == nil {
+		t.Fatal("accepted a scalar method without enforcing it")
+	}
+}
+
+// Typos or unsupported shapes must not collapse to a method-only rule.
+func TestInvalidHTTPGlobs(t *testing.T) {
+	for _, paths := range []string{
+		`[!other "/a/*"]`, `!glob "/a/*"`, `[!glob ["/a/*"]]`, `[!glob ""]`,
+		`[!glob "/a*/b"]`, `[!glob "/**"]`, `[!glob "/[abc]"]`, `[!glob "/?"]`,
+		`[!glob "/(a|b)"]`, `[!glob "/a//b"]`, `[!glob "./*"]`, `[!glob "/../*"]`,
+		`[!glob "/a%2Fb"]`, `[!glob "/a;b"]`, `[!glob "/a\\b"]`,
+	} {
+		for _, key := range []string{"allow", "deny"} {
+			data := key + ": [{dest: https://example.org, http: [{paths: " + paths + "}]}]"
+			if _, err := parseConfig("fixture.yaml", []byte(data)); err == nil {
+				t.Errorf("accepted %s", data)
+			}
 		}
 	}
 }

@@ -10,6 +10,7 @@ hostname) → 403, URL rule mismatch → 403.
 import json
 import os
 import posixpath
+import re
 import socket
 import struct
 import urllib.parse
@@ -311,7 +312,22 @@ def _matches_prefix(path, prefix):
     return path == prefix or path.startswith(prefix + "/")
 
 
-def _matches_rule(url_path, rule, method, path):
+def _matches_glob(pattern, raw, deny):
+    # Never authorize decoded or cleaned bytes. A broad allow must not
+    # override a glob veto by encoding the target differently.
+    if raw == "/":
+        return pattern == "/"
+    parts = raw.split("/")[1:]
+    if not raw.startswith("/") or any(
+            part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._~-]+", part)
+            for part in parts):
+        return deny
+    expected = pattern.split("/")[1:]
+    return len(parts) == len(expected) and all(
+        want == "*" or want == actual for want, actual in zip(expected, parts))
+
+
+def _matches_rule(url_path, rule, method, path, raw, deny):
     """Return True if the request matches this http rule."""
     # Method check
     methods = rule.get("methods")
@@ -323,7 +339,10 @@ def _matches_rule(url_path, rule, method, path):
     if paths:
         for p in paths:
             effective = _effective_path(url_path, p["path"])
-            if _matches_prefix(path, effective):
+            if p.get("glob"):
+                if _matches_glob(effective, raw, deny):
+                    return True
+            elif _matches_prefix(path, effective):
                 return True
         return False
 
@@ -362,7 +381,8 @@ def request(flow: mhttp.HTTPFlow) -> None:
 
     host = flow.request.pretty_host.lower() if flow.request.pretty_host else ""
     # Split the raw target before decoding: query data cannot change the path.
-    path = normalize_path(flow.request.path.partition("?")[0])
+    raw = flow.request.path.partition("?")[0]
+    path = normalize_path(raw)
     method = flow.request.method
 
     # Collect all matching rule lists
@@ -374,7 +394,7 @@ def request(flow: mhttp.HTTPFlow) -> None:
     destination = flow.server_conn.address
     denied = _collect_denies(host, addr or destination,
                             destination[1] if destination else None)
-    if _matches_sources(denied, method, path):
+    if _matches_sources(denied, method, path, raw, deny=True):
         flow.response = mhttp.Response.make(
             403, b"Blocked by Membrane: request matched a deny rule.\n",
             {"Content-Type": "text/plain; charset=utf-8"})
@@ -388,7 +408,7 @@ def request(flow: mhttp.HTTPFlow) -> None:
             {"Content-Type": "text/plain; charset=utf-8"})
         return
 
-    if _matches_sources(matched, method, path):
+    if _matches_sources(matched, method, path, raw):
         return
 
     flow.response = mhttp.Response.make(
@@ -396,7 +416,7 @@ def request(flow: mhttp.HTTPFlow) -> None:
         {"Content-Type": "text/plain; charset=utf-8"})
 
 
-def _matches_sources(matched, method, path):
+def _matches_sources(matched, method, path, raw, deny=False):
     for rule_list in matched:
         for url_path, http_rules in rule_list:
             if not http_rules:
@@ -405,7 +425,7 @@ def _matches_sources(matched, method, path):
                     return True
             else:
                 for rule in http_rules:
-                    if _matches_rule(url_path, rule, method, path):
+                    if _matches_rule(url_path, rule, method, path, raw, deny):
                         return True
     return False
 
@@ -418,4 +438,5 @@ def responseheaders(flow: mhttp.HTTPFlow) -> None:
 # Signal to entrypoint.sh that the addon has fully loaded.
 # Must come at the bottom of the module — anything after this line
 # would not be initialized when the file appears.
-open("/tmp/mitmproxy-addon-loaded", "w").close()
+with open("/tmp/mitmproxy-addon-loaded", "w") as marker:
+    marker.write("path-glob\n")
