@@ -46,7 +46,7 @@ go install github.com/noperator/membrane/cmd/membrane@latest
 
 <details><summary>Initial setup</summary>
 
-On first run, Membrane checks that its host prerequisites are present and healthy (or otherwise offers to configure them). It then clones the repo to `~/.membrane/src/`, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs check for source updates automatically while preserving existing configuration.
+On first run, Membrane checks that its host prerequisites are present and healthy (or otherwise offers to configure them). It then clones the repo to `~/.membrane/src/`, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs use the local installation and build only missing images. Run `membrane --update` to check for source updates on main and rebuild updated images while preserving existing configuration.
 
 On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abiosoft/colima) VM with [Sysbox](https://github.com/nestybox/sysbox) installed. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh), which installs the host tools, creates/configures the dedicated VM, activates BPF LSM in its Linux kernel, installs Sysbox, and makes its backing services persistent across VM restarts. The dedicated Colima profile keeps Membrane's containers and images isolated from your existing Docker setup.
 
@@ -64,7 +64,7 @@ Usage: membrane [options] [-- command...]
 Options:
       --no-global-config         skip reading ~/.membrane/config.yaml (workspace and CLI flags still apply)
       --no-trace                 disable eBPF tracing
-      --no-update                skip checking for updates
+      --update                   check for updates before starting
       --reset[=cid]              remove membrane state and exit (c=containers, i=image, d=directory)
       --session-id-file string   write session ID to this file on startup (for test harnesses)
       --trace-log string         path for trace log file (default: ~/.membrane/sessions/<id>/logs/membrane-agent-<id>.jsonl.gz)

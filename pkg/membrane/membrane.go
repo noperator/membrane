@@ -27,7 +27,7 @@ type CLIOverrides struct {
 
 // Run is the main entry point called from cmd/membrane/main.go.
 // passthrough args are forwarded as the container command.
-func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
+func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
 
 	if runtime.GOOS == "darwin" {
 		os.Setenv("DOCKER_CONTEXT", "colima-membrane")
@@ -39,7 +39,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 
 	// Dependency setup may need installer files from the update.
-	if !noUpdate && onMain(repoDir) {
+	if updateRequested && onMain(repoDir) {
 		if err := checkAndUpdate(repoDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
 		}
@@ -58,7 +58,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	if err := writeDefaultFiles(membraneDir); err != nil {
 		return err
 	}
-	if err := ensureImages(repoDir); err != nil {
+	if err := ensureImages(repoDir, updateRequested); err != nil {
 		return err
 	}
 

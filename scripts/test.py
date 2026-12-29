@@ -101,7 +101,7 @@ def membrane(ctx, command, *, options=(), **kwargs):
     """Run an ordinary non-tracing workload and retain its session ID for logs."""
     trust_fixture(ctx, kwargs.get("cwd", ctx.workdir), kwargs.get("env", ctx.environment))
     ctx.invocation += 1
-    return run(ctx, [ctx.membrane_cmd, "--no-update", "--no-trace", "--no-global-config",
+    return run(ctx, [ctx.membrane_cmd, "--no-trace", "--no-global-config",
                      f"--session-id-file={ctx.workdir / f'session-id-{ctx.invocation}'}",
                      *options, "--", *command], **kwargs)
 
@@ -583,7 +583,7 @@ class Session:
         self.ctx, self.directory = ctx, directory
         self.idfile = directory / ("session-id-" + name if name else "session-id")
         self.logfile = directory / ("output-" + name + ".log" if name else "output.log")
-        self.args = [ctx.membrane_cmd, "--no-update", "--no-global-config",
+        self.args = [ctx.membrane_cmd, "--no-global-config",
                      f"--session-id-file={self.idfile}", *options, "--", *command]
         self.env = env if env is not None else ctx.environment
         self.use_terminal = terminal
@@ -1009,7 +1009,7 @@ while [ ! -e continue ]; do sleep 0.1; done
             (directory / name).unlink()
 
     build_trace_workload(ctx)
-    run(ctx, [ctx.membrane_cmd, "--no-update", "--no-global-config",
+    run(ctx, [ctx.membrane_cmd, "--no-global-config",
               "--trace-log=" + str(ctx.workdir / "exit37.gz"), "--", "bash", "-c", "exit 37"],
         timeout=60, expected=37)
     check(ctx, True, "workload exit 37 preserved")
@@ -2981,7 +2981,7 @@ def main():
     if not args.no_warmup:
         print("=== Warmup ===", flush=True)
         try:
-            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"), "--no-update", "--no-trace",
+            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"), "--no-trace",
                                 "--no-global-config", "--", "echo", "ok"],
                          cwd=REPO_ROOT, env=environment, timeout=1800)
         except TestFailure as error:

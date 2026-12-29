@@ -221,7 +221,7 @@ func TestWriteDefaultFilesRejectsUnusableLinks(t *testing.T) {
 }
 
 // An upgraded CLI needs the new installer before dependency setup. Declining
-// setup must leave both existing image tags due for rebuild on the next run.
+// setup must leave both existing image tags due for rebuild on the next explicit update.
 func TestUpdateBeforeDependencySetup(t *testing.T) {
 	home := t.TempDir()
 	repo := filepath.Join(home, ".membrane", "src")
@@ -254,7 +254,7 @@ case "$3 $4" in
   "pull --ff-only") : > "$2/scripts/install-linux.sh"; : > "$2/scripts/install-macos.sh" ;;
   *) exit 99 ;;
 esac`)
-	err = Run(false, false, false, "", "", nil, CLIOverrides{})
+	err = Run(true, false, false, "", "", nil, CLIOverrides{})
 	if err == nil || (!strings.Contains(err.Error(), "dependency check failed") && !strings.Contains(err.Error(), "run bash")) {
 		t.Fatalf("expected setup offer from updated checkout, got %v", err)
 	}
@@ -265,8 +265,15 @@ case "$1" in
   build) echo "$3" >> "$HOME/builds" ;;
   *) exit 99 ;;
 esac`)
+	// Ordinary startup must leave an interrupted update pending.
+	if err := ensureImages(repo, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "builds")); !os.IsNotExist(err) {
+		t.Fatal("unexpected rebuild without --update")
+	}
 	for range 2 {
-		if err := ensureImages(repo); err != nil {
+		if err := ensureImages(repo, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -293,7 +300,7 @@ case "$1" in
   *) exit 99 ;;
 esac
 exit 0`)
-			if err := ensureImages(dir); err != nil {
+			if err := ensureImages(dir, false); err != nil {
 				t.Fatal(err)
 			}
 			builds, err := os.ReadFile(filepath.Join(dir, "builds"))
