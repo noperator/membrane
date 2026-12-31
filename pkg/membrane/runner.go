@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -137,7 +138,13 @@ func createSessionCgroup(ctx context.Context, s *sessionNames) (func() error, er
 	return cleanup, nil
 }
 
-func newSession(membraneDir string) (sessionNames, error) {
+func newSession(membraneDir, prefix string) (sessionNames, error) {
+	if prefix != "" {
+		if ok, _ := regexp.MatchString(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`, prefix); !ok {
+			return sessionNames{}, fmt.Errorf("invalid container name prefix %q", prefix)
+		}
+		prefix += "-"
+	}
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return sessionNames{}, fmt.Errorf("generate session ID: %w", err)
@@ -145,8 +152,8 @@ func newSession(membraneDir string) (sessionNames, error) {
 	id := hex.EncodeToString(b[:])
 	s := sessionNames{
 		id:               id,
-		agentContainer:   "membrane-agent-" + id,
-		handlerContainer: "membrane-handler-" + id,
+		agentContainer:   prefix + "membrane-agent-" + id,
+		handlerContainer: prefix + "membrane-handler-" + id,
 		internalNetwork:  "membrane-internal-" + id,
 		externalNetwork:  "membrane-external-" + id,
 		caVolume:         "membrane-ca-" + id,
@@ -195,7 +202,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			return err
 		}
 		// Prevent a created container from starting after enforcement is released.
-		out, err := exec.Command("docker", "container", "ls", "-aq", "--filter", "name=^/"+s.agentContainer+"$").CombinedOutput()
+		out, err := exec.Command("docker", "container", "ls", "-aq", "--filter", "name=^/"+regexp.QuoteMeta(s.agentContainer)+"$").CombinedOutput()
 		if err != nil || len(strings.TrimSpace(string(out))) != 0 {
 			return fmt.Errorf("cannot confirm agent removal: %s (%v)", out, err)
 		}
@@ -299,6 +306,16 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			"-e", "MEMBRANE_POLICY_ROOTS=/policy-roots")
 	}
 
+	if len(cfg.Publish) != 0 {
+		var ports []string
+		for _, mapping := range cfg.Publish {
+			port := strconv.Itoa(int(mapping.port))
+			if !slices.Contains(ports, port) {
+				ports = append(ports, port)
+			}
+		}
+		handlerArgs = append(handlerArgs, "-e", "MEMBRANE_PUBLISHED_PORTS="+strings.Join(ports, ","))
+	}
 	handlerArgs = append(handlerArgs, handlerImageName)
 
 	if out, err := exec.CommandContext(ctx, "docker", handlerArgs...).CombinedOutput(); err != nil {
@@ -306,7 +323,7 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 	}
 
 	// Keep handler logs readable during the session; gzip them on cleanup.
-	logPath := filepath.Join(s.logsDir, s.handlerContainer+".log")
+	logPath := filepath.Join(s.logsDir, handlerImageName+"-"+s.id+".log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return cleanup, "", fmt.Errorf("create handler log file: %w", err)
@@ -342,23 +359,40 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 		return cleanup, "", fmt.Errorf("connect handler to internal network: %s: %w", out, err)
 	}
 
-	// Wait for handler ready signal (timeout 30s).
-	for i := 0; i < 30; i++ {
-		if err := ctx.Err(); err != nil {
-			return cleanup, "", err
+	// Wait for handler readiness inside the container so each poll is local.
+	// Bound both the CLI and the remote process, which can outlive docker exec.
+	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(readyCtx, "docker", "exec", s.handlerContainer,
+		"timeout", "30", "sh", "-ec", `until test "$1" /tmp/handler-ready; do sleep 0.1; done`,
+		"wait-ready", readyTest).Run(); err != nil {
+		if ctx.Err() != nil {
+			return cleanup, "", ctx.Err()
 		}
-		if exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
-			"test", readyTest, "/tmp/handler-ready").Run() == nil {
-			break
+		logs, _ := exec.CommandContext(ctx, "docker", "logs", s.handlerContainer).CombinedOutput()
+		return cleanup, "", fmt.Errorf(
+			"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler): %w\nHandler logs:\n%s", err, logs)
+	}
+
+	if len(cfg.Publish) != 0 {
+		if err := exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
+			"/usr/local/bin/membrane-forward", "--check").Run(); err != nil {
+			return cleanup, "", fmt.Errorf("handler lacks TCP publishing support; rebuild membrane-handler: %w", err)
 		}
-		running, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", s.handlerContainer).Output()
-		if i == 29 || strings.TrimSpace(string(running)) != "true" {
-			logs, _ := exec.CommandContext(ctx, "docker", "logs",
-				s.handlerContainer).CombinedOutput()
-			return cleanup, "", fmt.Errorf(
-				"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler)\nHandler logs:\n%s", logs)
+	}
+
+	// An older addon silently treats a glob deny as a literal prefix.
+	needsGlobs := false
+	for _, network := range slices.Concat(cfg.Allow, cfg.Deny) {
+		for _, rule := range network.HTTP {
+			needsGlobs = needsGlobs || slices.ContainsFunc(rule.Paths, func(p PathRule) bool { return p.Glob })
 		}
-		time.Sleep(time.Second)
+	}
+	if needsGlobs {
+		if err := exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
+			"grep", "-qx", "path-glob", "/tmp/mitmproxy-addon-loaded").Run(); err != nil {
+			return cleanup, "", fmt.Errorf("handler lacks HTTP path glob support; rebuild membrane-handler: %w", err)
+		}
 	}
 
 	out, err := exec.Command("docker", "inspect", "-f",

@@ -121,6 +121,26 @@ func TestResolveMounts(t *testing.T) {
 	}
 }
 
+// The default git-meta selector must allow ordinary directories, and skipping
+// Git discovery must not drop a later explicit mount or its readonly mode.
+func TestResolveMountsOutsideGit(t *testing.T) {
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(workspace))
+	meta := directoryMount{Type: "git-meta", Mode: "ro"}
+	root := directoryMount{Type: "git-root", Mode: "ro"}
+	want := []directoryMount{{Path: workspace, Mode: "rw"}, {Path: filepath.Dir(workspace), Mode: "ro"}}
+	for _, selectors := range [][]directoryMount{{meta}, {root}, {meta, root}} {
+		configured := append(selectors, directoryMount{Path: "..", Mode: "ro"})
+		mounts, err := resolveMounts(workspace, configured)
+		if err != nil || !reflect.DeepEqual(mounts, want) {
+			t.Fatalf("%v: got %v, %v; want %v", configured, mounts, err, want)
+		}
+	}
+}
+
 // A linked checkout needs the shared metadata, not just its private worktree
 // directory. These real Git layouts also catch path trimming and .git guessing.
 func TestResolveGitMounts(t *testing.T) {
@@ -229,8 +249,14 @@ func TestResolveGitMounts(t *testing.T) {
 			}
 			configured := []directoryMount{{Type: kind, Mode: "rw"}}
 			label := fmt.Sprintf("mounts[0] type %q", kind)
-			if _, err := resolveMounts(root, configured); err == nil || !strings.Contains(err.Error(), label) {
-				t.Fatalf("non-repository must fail discovery: %v", err)
+			// A broken worktree pointer also produces exit 128 and "not a git
+			// repository", but silently skipping it could omit a readonly mount.
+			broken := t.TempDir()
+			if err := os.WriteFile(filepath.Join(broken, ".git"), []byte("gitdir: missing\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := resolveMounts(broken, configured); err == nil || !strings.Contains(err.Error(), label) || !strings.Contains(err.Error(), "missing") {
+				t.Fatalf("broken Git directory must fail discovery: %v", err)
 			}
 			gitDir := t.TempDir()
 			t.Setenv("PATH", gitDir)

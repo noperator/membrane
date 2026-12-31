@@ -19,9 +19,9 @@ nonlo_count() {
 }
 
 # Wait for both interfaces
-for i in $(seq 1 15); do
+for i in $(seq 1 150); do
     [ "$(nonlo_count)" -ge 2 ] && break
-    sleep 1
+    sleep 0.1
 done
 [ "$(nonlo_count)" -ge 2 ] ||
     {
@@ -149,6 +149,13 @@ else
     ALLOWED_ELEMENTS=""
 fi
 
+# Only replies to handler-initiated connections from published agent ports
+# may bypass transport denies. New outbound flows still go through deny.
+PUBLISHED_REPLIES=""
+if [ -n "${MEMBRANE_PUBLISHED_PORTS:-}" ]; then
+    PUBLISHED_REPLIES="iifname \"$INTERNAL_IF\" fib daddr type local ct direction reply ct state established tcp sport { $MEMBRANE_PUBLISHED_PORTS } return"
+fi
+
 # Set up nftables
 nft -f - <<EOF
 table ip membrane
@@ -174,6 +181,7 @@ table ip membrane {
         type filter hook prerouting priority -150; policy accept;
         # The local DNS control service still applies the allow list itself.
         iifname "$INTERNAL_IF" fib daddr type local udp dport 53 return
+        $PUBLISHED_REPLIES
         iifname "$INTERNAL_IF" jump deny
     }
 
@@ -303,17 +311,17 @@ supervise mitmproxy "$MITMPROXY_PID"
 # (timeout 15s). The port-bind alone is insufficient — mitmproxy
 # accepts connections at the kernel level before the addon's
 # _load_rules() and module initialization complete.
-for i in $(seq 1 15); do
+for i in $(seq 1 150); do
     check_children
-    if (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null &&
-        [ -f /tmp/mitmproxy-addon-loaded ]; then
+    if [ -f /tmp/mitmproxy-addon-loaded ] &&
+        (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null; then
         break
     fi
-    if [ "$i" -eq 15 ]; then
+    if [ "$i" -eq 150 ]; then
         echo "ERROR: mitmproxy did not become ready within 15s"
         exit 1
     fi
-    sleep 1
+    sleep 0.1
 done
 echo "mitmproxy ready."
 

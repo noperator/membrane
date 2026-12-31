@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	noUpdate := flag.Bool("no-update", false, "skip checking for updates")
+	update := flag.Bool("update", false, "check for updates before starting")
 	noTrace := flag.Bool("no-trace", false, "disable eBPF tracing")
 	noGlobalConfig := flag.Bool("no-global-config", false, "skip reading ~/.membrane/config.yaml (workspace and CLI flags still apply)")
 	traceLog := flag.String("trace-log", "", "path for trace log file (default: ~/.membrane/sessions/<id>/logs/membrane-agent-<id>.jsonl.gz)")
@@ -20,17 +20,19 @@ func main() {
 	readonly := flag.StringArrayP("readonly", "r", []string{}, "readonly pattern (repeatable)")
 	allow := flag.StringArrayP("allow", "a", []string{}, "allow rule: hostname, IP, CIDR, or URL (repeatable)")
 	arg := flag.StringArray("arg", []string{}, "extra docker run argument (repeatable)")
+	publish := flag.StringArrayP("publish", "p", nil, "publish TCP [host_address:]host_port:agent_port (repeatable, default 127.0.0.1)")
+	namePrefix := flag.String("name-prefix", "", "container name prefix")
 	dnsResolver := flag.String("dns-resolver", "", "DNS resolver (overrides config file)")
 	sessionIDFile := flag.String("session-id-file", "", "write session ID to this file on startup (for test harnesses)")
 	var reset stringFlag
 	flag.Var(&reset, "reset", "remove membrane state and exit (c=containers, i=image, d=directory)")
 	flag.Lookup("reset").NoOptDefVal = "cid"
 	optionFlags := flag.NewFlagSet("", flag.ContinueOnError)
-	for _, name := range []string{"no-global-config", "no-trace", "no-update", "reset", "session-id-file", "trace-log"} {
+	for _, name := range []string{"no-global-config", "no-trace", "update", "reset", "session-id-file", "trace-log"} {
 		optionFlags.AddFlag(flag.Lookup(name))
 	}
 	configFlags := flag.NewFlagSet("", flag.ContinueOnError)
-	for _, name := range []string{"sealed", "readonly", "allow", "arg", "dns-resolver"} {
+	for _, name := range []string{"sealed", "readonly", "allow", "arg", "dns-resolver", "name-prefix", "publish"} {
 		configFlags.AddFlag(flag.Lookup(name))
 	}
 	flag.Usage = func() {
@@ -48,6 +50,10 @@ func main() {
 	for _, arg := range os.Args[1:] {
 		if arg == "--" {
 			break
+		}
+		if len(*publish) > 0 && strings.HasPrefix(arg, "-p") && !strings.HasPrefix(arg, "-p=") {
+			fmt.Fprintln(os.Stderr, "membrane: use -p=[host_address:]host_port:agent_port")
+			os.Exit(1)
 		}
 		if !strings.HasPrefix(arg, "-") {
 			fmt.Fprintf(os.Stderr, "membrane: unexpected argument %q\n", arg)
@@ -68,10 +74,12 @@ func main() {
 		Readonly:    *readonly,
 		Allow:       *allow,
 		Args:        *arg,
+		NamePrefix:  *namePrefix,
+		Publish:     *publish,
 		DNSResolver: *dnsResolver,
 	}
 
-	if err := membrane.Run(*noUpdate, !*noTrace, *noGlobalConfig, *traceLog, *sessionIDFile, flag.Args(), cli); err != nil {
+	if err := membrane.Run(*update, !*noTrace, *noGlobalConfig, *traceLog, *sessionIDFile, flag.Args(), cli); err != nil {
 		var exitErr *membrane.ExitError
 		if errors.As(err, &exitErr) {
 			os.Exit(exitErr.Code)

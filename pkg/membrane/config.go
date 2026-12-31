@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,8 @@ import (
 )
 
 type config struct {
+	Publish     []publication    `yaml:"publish"`
+	NamePrefix  string           `yaml:"name_prefix"`
 	DNSResolver string           `yaml:"dns_resolver"`
 	SSLInsecure bool             `yaml:"ssl_insecure"`
 	Sealed      []string         `yaml:"sealed"`
@@ -67,7 +70,10 @@ type HTTPRule struct {
 
 type PathRule struct {
 	Path string `json:"path"`
+	Glob bool   `json:"glob,omitempty"`
 }
+
+var globLiteral = regexp.MustCompile(`^[a-zA-Z0-9._~-]+$`)
 
 func (r *NetworkRule) UnmarshalYAML(value *yaml.Node) error {
 	switch value.Kind {
@@ -199,11 +205,20 @@ func (r *NetworkRule) parseMappingNode(value *yaml.Node) error {
 
 	if httpNode != nil {
 		r.HTTP = nil
+		if httpNode.Kind != yaml.SequenceNode || httpNode.ShortTag() != "!!seq" {
+			return fmt.Errorf("http must be a list")
+		}
 		for _, ruleNode := range httpNode.Content {
+			if ruleNode.Kind != yaml.MappingNode || ruleNode.ShortTag() != "!!map" {
+				return fmt.Errorf("HTTP rule must be a mapping")
+			}
 			var hr HTTPRule
 			for i := 0; i+1 < len(ruleNode.Content); i += 2 {
 				key := ruleNode.Content[i].Value
 				val := ruleNode.Content[i+1]
+				if val.Kind != yaml.SequenceNode || val.ShortTag() != "!!seq" {
+					return fmt.Errorf("HTTP %s must be a list", key)
+				}
 				switch key {
 				case "methods":
 					for _, n := range val.Content {
@@ -211,8 +226,32 @@ func (r *NetworkRule) parseMappingNode(value *yaml.Node) error {
 					}
 				case "paths":
 					for _, n := range val.Content {
-						hr.Paths = append(hr.Paths, PathRule{Path: n.Value})
+						p := PathRule{Path: n.Value, Glob: n.ShortTag() == "!glob"}
+						if n.Kind != yaml.ScalarNode {
+							return fmt.Errorf("HTTP path must be a string")
+						}
+						if !p.Glob && (n.ShortTag() == "!!null" || n.Style&yaml.TaggedStyle != 0 && n.ShortTag() != "!!str") {
+							return fmt.Errorf("invalid HTTP path tag %q", n.Tag)
+						}
+						if p.Glob && p.Path != "/" {
+							effective := p.Path
+							if !strings.HasPrefix(effective, "/") {
+								// URL decoding must never introduce a wildcard in the base.
+								if strings.Contains(r.Path, "*") {
+									return fmt.Errorf("invalid glob base path %q", r.Path)
+								}
+								effective = strings.TrimRight(r.Path, "/") + "/" + effective
+							}
+							for _, part := range strings.Split(effective[1:], "/") {
+								if part != "*" && (part == "." || part == ".." || !globLiteral.MatchString(part)) {
+									return fmt.Errorf("invalid HTTP path glob %q", p.Path)
+								}
+							}
+						}
+						hr.Paths = append(hr.Paths, p)
 					}
+				default:
+					return fmt.Errorf("unknown HTTP rule field %q", key)
 				}
 			}
 			r.HTTP = append(r.HTTP, hr)
@@ -301,6 +340,9 @@ func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 			if err != nil {
 				return nil, fmt.Errorf("load workspace config: %w", err)
 			}
+			if workspace.NamePrefix != "" {
+				base.NamePrefix = workspace.NamePrefix
+			}
 			if workspace.DNSResolver != "" {
 				base.DNSResolver = workspace.DNSResolver
 			}
@@ -308,6 +350,7 @@ func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 			base.Readonly = append(base.Readonly, workspace.Readonly...)
 			base.Mounts = append(base.Mounts, workspace.Mounts...)
 			base.Args = append(base.Args, workspace.Args...)
+			base.Publish = append(base.Publish, workspace.Publish...)
 			base.Allow = append(base.Allow, workspace.Allow...)
 			base.Deny = append(base.Deny, workspace.Deny...)
 			base.Persist = append(base.Persist, workspace.Persist...)
@@ -339,10 +382,23 @@ func parseConfig(filename string, data []byte) (*config, error) {
 	var entries struct {
 		Deny    []*NetworkRule         `yaml:"deny"`
 		Mounts  []map[string]yaml.Node `yaml:"mounts"`
+		Publish yaml.Node              `yaml:"publish"`
 		Persist yaml.Node              `yaml:"persist"`
 	}
 	if err := yaml.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", filename, err)
+	}
+	if node := entries.Publish; node.Kind != 0 {
+		if node.Kind != yaml.SequenceNode {
+			return nil, fmt.Errorf("parse %s: publish must be a list", filename)
+		}
+		// YAML nulls can disappear from the decoded list and empty maps
+		// can silently produce a zero-valued listener.
+		for i, value := range node.Content {
+			if value.ShortTag() != "!!str" || value.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("parse %s: publish[%d] must be a port mapping string", filename, i)
+			}
+		}
 	}
 	if node := entries.Persist; node.Kind != 0 {
 		if node.Kind != yaml.SequenceNode {

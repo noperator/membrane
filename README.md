@@ -46,7 +46,7 @@ go install github.com/noperator/membrane/cmd/membrane@latest
 
 <details><summary>Initial setup</summary>
 
-On first run, Membrane checks that its host prerequisites are present and healthy (or otherwise offers to configure them). It then clones the repo to `~/.membrane/src/`, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs check for source updates automatically while preserving existing configuration.
+On first run, Membrane checks that its host prerequisites are present and healthy (or otherwise offers to configure them). It then clones the repo to `~/.membrane/src/`, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs use the local installation and build only missing images. Run `membrane --update` to check for source updates on main and rebuild updated images while preserving existing configuration.
 
 On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abiosoft/colima) VM with [Sysbox](https://github.com/nestybox/sysbox) installed. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh), which installs the host tools, creates/configures the dedicated VM, activates BPF LSM in its Linux kernel, installs Sysbox, and makes its backing services persistent across VM restarts. The dedicated Colima profile keeps Membrane's containers and images isolated from your existing Docker setup.
 
@@ -64,7 +64,7 @@ Usage: membrane [options] [-- command...]
 Options:
       --no-global-config         skip reading ~/.membrane/config.yaml (workspace and CLI flags still apply)
       --no-trace                 disable eBPF tracing
-      --no-update                skip checking for updates
+      --update                   check for updates before starting
       --reset[=cid]              remove membrane state and exit (c=containers, i=image, d=directory)
       --session-id-file string   write session ID to this file on startup (for test harnesses)
       --trace-log string         path for trace log file (default: ~/.membrane/sessions/<id>/logs/membrane-agent-<id>.jsonl.gz)
@@ -73,6 +73,8 @@ Config:
   -a, --allow stringArray      allow rule: hostname, IP, CIDR, or URL (repeatable)
       --arg stringArray        extra docker run argument (repeatable)
       --dns-resolver string    DNS resolver (overrides config file)
+      --name-prefix string     container name prefix
+  -p, --publish stringArray    publish TCP [host_address:]host_port:agent_port (repeatable, default 127.0.0.1)
   -s, --sealed stringArray     sealed pattern (repeatable)
   -r, --readonly stringArray   readonly pattern (repeatable)
 ```
@@ -229,7 +231,7 @@ exec  ls: ls -lh blog.html
 Configuration is YAML and works at two levels:
 
 - **Global** (`~/.membrane/config.yaml`): Applies to every workspace. Written from the default template on first run. Edit this to set your additional mounts, persistence, baseline allow and deny lists, sealed patterns, and readonly patterns. `--no-global-config` skips this entire global configuration and otherwise relies on a local workspace configuration.
-- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. A nonempty workspace `dns_resolver` overrides the global value. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
+- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. Nonempty workspace values for `dns_resolver` and `name_prefix` override their global settings. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, port publishing, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
 
 ```yaml
 # `mounts` selects additional existing directories at canonical host paths. The
@@ -245,6 +247,13 @@ mounts:
   - type: git-meta
     mode: ro
   - path: ../shared-library
+
+# `publish` binds TCP ports on the host running the CLI. The agent
+# service should listen on 0.0.0.0; a loopback-only service is unreachable.
+publish:
+  - "9120:9120"              # same as --publish=127.0.0.1:9120:9120
+  - "127.0.0.1:8642:8080"    # host port 8642 to agent port 8080
+  # - "0.0.0.0:9000:9000"    # exposes the service on all host IPv4 interfaces
 
 # `persist` mirrors absolute paths under ~/.membrane/sessions/<id>/artifacts/.
 # Directories end with a slash. Other paths are regular files.
@@ -339,6 +348,16 @@ allow:
   - dest: "*"
     http:
       - methods: [GET]
+
+  # 11. Path glob: allow wildcard segments between slashes. In this case, it
+  # permits clone, fetch and pull without permitting push. Each * matches one
+  # nonempty segment of ASCII letters, digits or ._~- except for . and .. on
+  # their own.
+  - dest: https://github.com
+    http:
+      - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
 
 # Matching deny rules veto any allow rule.
 deny:

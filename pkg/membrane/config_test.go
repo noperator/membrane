@@ -1,6 +1,7 @@
 package membrane
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -221,7 +222,7 @@ func TestWriteDefaultFilesRejectsUnusableLinks(t *testing.T) {
 }
 
 // An upgraded CLI needs the new installer before dependency setup. Declining
-// setup must leave both existing image tags due for rebuild on the next run.
+// setup must leave both existing image tags due for rebuild on the next explicit update.
 func TestUpdateBeforeDependencySetup(t *testing.T) {
 	home := t.TempDir()
 	repo := filepath.Join(home, ".membrane", "src")
@@ -254,7 +255,7 @@ case "$3 $4" in
   "pull --ff-only") : > "$2/scripts/install-linux.sh"; : > "$2/scripts/install-macos.sh" ;;
   *) exit 99 ;;
 esac`)
-	err = Run(false, false, false, "", "", nil, CLIOverrides{})
+	err = Run(true, false, false, "", "", nil, CLIOverrides{})
 	if err == nil || (!strings.Contains(err.Error(), "dependency check failed") && !strings.Contains(err.Error(), "run bash")) {
 		t.Fatalf("expected setup offer from updated checkout, got %v", err)
 	}
@@ -265,8 +266,15 @@ case "$1" in
   build) echo "$3" >> "$HOME/builds" ;;
   *) exit 99 ;;
 esac`)
+	// Ordinary startup must leave an interrupted update pending.
+	if err := ensureImages(repo, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "builds")); !os.IsNotExist(err) {
+		t.Fatal("unexpected rebuild without --update")
+	}
 	for range 2 {
-		if err := ensureImages(repo); err != nil {
+		if err := ensureImages(repo, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -293,7 +301,7 @@ case "$1" in
   *) exit 99 ;;
 esac
 exit 0`)
-			if err := ensureImages(dir); err != nil {
+			if err := ensureImages(dir, false); err != nil {
 				t.Fatal(err)
 			}
 			builds, err := os.ReadFile(filepath.Join(dir, "builds"))
@@ -567,8 +575,10 @@ func TestDenyConfig(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(home, ".membrane"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	global := "allow: ['*']\ndeny: [https://api.example.com/v1/]\n"
-	local := "allow: [api.example.com]\ndeny: [{dest: '*.example.com', ports: [443], http: [{methods: [GET, POST], paths: [v1, /v2]}]}]\n"
+	global := `allow: [{dest: https://example.org, http: [{paths: [!glob "/*/*/read", /v1]}]}]
+deny: [https://api.example.com/v1/]
+`
+	local := "allow: [api.example.com]\ndeny: [{dest: '*.example.com', ports: [443], http: [{methods: [GET, POST], paths: [v1, !glob \"*/read\"]}]}]\n"
 	for path, contents := range map[string]string{
 		filepath.Join(home, ".membrane/config.yaml"): global,
 		filepath.Join(workspace, ".membrane.yaml"):   local,
@@ -597,6 +607,23 @@ func TestDenyConfig(t *testing.T) {
 		if rule.Type != "host-pattern" || rule.Ports[0] != (portRule{443, "tcp"}) || len(rule.HTTP[0].Methods) != 2 || len(rule.HTTP[0].Paths) != 2 {
 			t.Fatalf("object deny: %+v", rule)
 		}
+		// Losing a glob tag during merging or serialization can silently disable a deny.
+		file, err := writeNetworkRulesFile(t.TempDir(), cfg.Allow, cfg.Deny)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var policy map[string][]NetworkRule
+		if err := json.Unmarshal(data, &policy); err != nil {
+			t.Fatal(err)
+		}
+		if policy["deny"][want-1].HTTP[0].Paths[1] != (PathRule{Path: "*/read", Glob: true}) ||
+			(!skip && !reflect.DeepEqual(policy["allow"][0].HTTP[0].Paths, []PathRule{{Path: "/*/*/read", Glob: true}, {Path: "/v1"}})) {
+			t.Fatalf("lost path semantics: %s", data)
+		}
 	}
 	for _, rules := range []string{"[example.com, 192.0.2.1, 192.0.2.0/24, '*', https://api.example.com/v1]", "[]", "null"} {
 		path := filepath.Join(workspace, "rules.yaml")
@@ -606,6 +633,32 @@ func TestDenyConfig(t *testing.T) {
 		cfg, err := loadConfigFile(path)
 		if err != nil || !reflect.DeepEqual(cfg.Allow, cfg.Deny) {
 			t.Fatalf("same grammar: cfg=%+v err=%v", cfg, err)
+		}
+	}
+}
+
+// A scalar method used to leave the method list empty, allowing any method
+// on the matching path instead of limiting the rule to the requested one.
+func TestGlobMethodConstraint(t *testing.T) {
+	data := `allow: [{dest: https://example.org, http: [{methods: POST, paths: [!glob "/*/read"]}]}]`
+	if _, err := parseConfig("fixture.yaml", []byte(data)); err == nil {
+		t.Fatal("accepted a scalar method without enforcing it")
+	}
+}
+
+// Typos or unsupported shapes must not collapse to a method-only rule.
+func TestInvalidHTTPGlobs(t *testing.T) {
+	for _, paths := range []string{
+		`[!other "/a/*"]`, `!glob "/a/*"`, `[!glob ["/a/*"]]`, `[!glob ""]`,
+		`[!glob "/a*/b"]`, `[!glob "/**"]`, `[!glob "/[abc]"]`, `[!glob "/?"]`,
+		`[!glob "/(a|b)"]`, `[!glob "/a//b"]`, `[!glob "./*"]`, `[!glob "/../*"]`,
+		`[!glob "/a%2Fb"]`, `[!glob "/a;b"]`, `[!glob "/a\\b"]`,
+	} {
+		for _, key := range []string{"allow", "deny"} {
+			data := key + ": [{dest: https://example.org, http: [{paths: " + paths + "}]}]"
+			if _, err := parseConfig("fixture.yaml", []byte(data)); err == nil {
+				t.Errorf("accepted %s", data)
+			}
 		}
 	}
 }
@@ -705,5 +758,28 @@ func TestLoadConfigUsesApprovedBytes(t *testing.T) {
 	store, err := readWorkspaceTrust(filepath.Join(home, ".membrane/trusted-workspaces.yaml"))
 	if err != nil || len(store.Trusted) != 1 || store.Trusted[0].Hash != workspaceConfigHash(path, data) {
 		t.Fatalf("must trust the parsed snapshot: store=%+v err=%v", store, err)
+	}
+}
+
+// Empty hosts and zero ports can create wildcard or random listeners.
+// Invalid list entries must fail rather than silently dropping a mapping.
+func TestPublishConfig(t *testing.T) {
+	for _, value := range []string{
+		"null", "[null]", "[{}]", "[':80:80']", "['localhost:80:80']", "['80']",
+		"['0:80']", "['80:0']", "['65536:1']", "['1:65536']", "['80:80/udp']",
+		"['80-81:80']", "['80:90-91']", "['bad:1:2:3']", "['80:80', null]",
+	} {
+		if _, err := parseConfig("fixture", []byte("publish: "+value)); err == nil {
+			t.Errorf("accepted publish: %s", value)
+		}
+	}
+	cfg, err := parseConfig("fixture", []byte(`publish: ["9120:8080", "0.0.0.0:1:65535", "[::1]:9090:80"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"127.0.0.1:9120", "0.0.0.0:1", "[::1]:9090"} {
+		if cfg.Publish[i].host.String() != want || cfg.Publish[i].port != []uint16{8080, 65535, 80}[i] {
+			t.Fatalf("incorrect listener or destination: %+v", cfg.Publish[i])
+		}
 	}
 }

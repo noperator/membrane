@@ -22,12 +22,14 @@ type CLIOverrides struct {
 	Readonly    []string
 	Allow       []string // raw strings, parsed via ParseAllowEntry
 	Args        []string
+	Publish     []string
+	NamePrefix  string
 	DNSResolver string
 }
 
 // Run is the main entry point called from cmd/membrane/main.go.
 // passthrough args are forwarded as the container command.
-func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
+func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
 
 	if runtime.GOOS == "darwin" {
 		os.Setenv("DOCKER_CONTEXT", "colima-membrane")
@@ -39,7 +41,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	}
 
 	// Dependency setup may need installer files from the update.
-	if !noUpdate && onMain(repoDir) {
+	if updateRequested && onMain(repoDir) {
 		if err := checkAndUpdate(repoDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: update check failed: %v\n", err)
 		}
@@ -58,7 +60,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	if err := writeDefaultFiles(membraneDir); err != nil {
 		return err
 	}
-	if err := ensureImages(repoDir); err != nil {
+	if err := ensureImages(repoDir, updateRequested); err != nil {
 		return err
 	}
 
@@ -80,12 +82,22 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	cfg.Sealed = append(cfg.Sealed, cli.Sealed...)
 	cfg.Readonly = append(cfg.Readonly, cli.Readonly...)
 	cfg.Args = append(cfg.Args, cli.Args...)
+	for _, entry := range cli.Publish {
+		var mapping publication
+		if err := mapping.UnmarshalText([]byte(entry)); err != nil {
+			return err
+		}
+		cfg.Publish = append(cfg.Publish, mapping)
+	}
 	for _, entry := range cli.Allow {
 		rule, err := ParseAllowEntry(entry)
 		if err != nil {
 			return fmt.Errorf("invalid --allow value %q: %w", entry, err)
 		}
 		cfg.Allow = append(cfg.Allow, rule)
+	}
+	if cli.NamePrefix != "" {
+		cfg.NamePrefix = cli.NamePrefix
 	}
 	if cli.DNSResolver != "" {
 		cfg.DNSResolver = cli.DNSResolver
@@ -100,7 +112,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 
-	s, err := newSession(membraneDir)
+	s, err := newSession(membraneDir, cfg.NamePrefix)
 	if err != nil {
 		return err
 	}
@@ -130,7 +142,7 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 	// Resolve trace log path before starting session (needed for bind mount).
 	traceLogFile := traceLog
 	if trace && traceLogFile == "" {
-		traceLogFile = filepath.Join(s.logsDir, s.agentContainer+".jsonl.gz")
+		traceLogFile = filepath.Join(s.logsDir, agentImageName+"-"+s.id+".jsonl.gz")
 	}
 	if trace && !filepath.IsAbs(traceLogFile) {
 		traceLogFile, err = filepath.Abs(traceLogFile)
@@ -237,6 +249,13 @@ func Run(noUpdate bool, trace bool, noGlobalConfig bool, traceLog string, sessio
 		return err
 	}
 
+	if len(cfg.Publish) != 0 {
+		closePorts, err := publishPorts(ctx, s, cfg.Publish)
+		if err != nil {
+			return err
+		}
+		defer closePorts()
+	}
 	return runAgent(ctx, s, args)
 }
 

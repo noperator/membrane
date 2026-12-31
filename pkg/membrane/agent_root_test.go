@@ -255,7 +255,7 @@ func TestAgentRootDefaults(t *testing.T) {
 // A directory may be selected globally and a missing child locally. The child
 // must exist without a second bind, and a read-only seed must retain its mode.
 func TestPersistenceStaging(t *testing.T) {
-	s, err := newSession(t.TempDir())
+	s, err := newSession(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

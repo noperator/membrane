@@ -1,5 +1,16 @@
 # Workspace .membrane.yaml entries are appended to the global list, not
-# replaced. This applies to mounts, persist, sealed, readonly, allow, deny, and args.
+# replaced. This applies to mounts, persist, publish, sealed, readonly, allow, deny, and args.
+
+# Optional container name prefix. Start with an ASCII letter or digit, then
+# use letters, digits, dots, underscores or hyphens.
+# name_prefix: hermes
+
+# `publish` maps TCP [host_address:]host_port:agent_port on the CLI host.
+# The default is 127.0.0.1. An explicit 0.0.0.0 exposes all IPv4 interfaces.
+# Services must listen on the agent network interface, typically 0.0.0.0.
+# publish:
+#   - "9120:9120"
+#   - "127.0.0.1:8642:8080"
 
 # `mounts` selects additional existing directories at canonical host paths. The
 # primary workspace remains the working directory and defaults to `rw`. Entries
@@ -218,13 +229,15 @@ allow:
   # --[ Code hosting
 
   # GitHub API, source, and artifact reads.
-  # HTTPS Git clone/fetch may need POST opt-in.
+  # HTTPS Git clone/fetch/pull only. Each * matches one unreserved segment.
   - dest: https://api.github.com
     http:
       - methods: [GET, HEAD]
   - dest: https://github.com
     http:
       - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
   - dest: https://codeload.github.com
     http:
       - methods: [GET, HEAD]

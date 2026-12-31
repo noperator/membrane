@@ -5,6 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY dns-proxy/ /src/dns-proxy/
 RUN cd /src/dns-proxy && CGO_ENABLED=0 go build -o /dns-proxy .
+COPY forward.go /src/forward.go
+RUN CGO_ENABLED=0 go build -trimpath -o /membrane-forward /src/forward.go
 COPY ebpf/ /src/ebpf/
 COPY tracer/ /src/tracer/
 RUN cd /src/tracer && go generate ./... && \
@@ -28,6 +30,7 @@ RUN pip3 install mitmproxy==12.2.1 --break-system-packages
 RUN mkdir -p /etc/membrane
 
 COPY --from=builder /dns-proxy /usr/local/bin/dns-proxy
+COPY --from=builder /membrane-forward /usr/local/bin/membrane-forward
 COPY --from=builder /tracer /usr/local/bin/tracer
 COPY entrypoint.sh /entrypoint.sh
 COPY supervisor.sh /supervisor.sh

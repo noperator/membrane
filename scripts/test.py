@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -101,7 +102,7 @@ def membrane(ctx, command, *, options=(), **kwargs):
     """Run an ordinary non-tracing workload and retain its session ID for logs."""
     trust_fixture(ctx, kwargs.get("cwd", ctx.workdir), kwargs.get("env", ctx.environment))
     ctx.invocation += 1
-    return run(ctx, [ctx.membrane_cmd, "--no-update", "--no-trace", "--no-global-config",
+    return run(ctx, [ctx.membrane_cmd, "--no-trace", "--no-global-config",
                      f"--session-id-file={ctx.workdir / f'session-id-{ctx.invocation}'}",
                      *options, "--", *command], **kwargs)
 
@@ -583,7 +584,7 @@ class Session:
         self.ctx, self.directory = ctx, directory
         self.idfile = directory / ("session-id-" + name if name else "session-id")
         self.logfile = directory / ("output-" + name + ".log" if name else "output.log")
-        self.args = [ctx.membrane_cmd, "--no-update", "--no-global-config",
+        self.args = [ctx.membrane_cmd, "--no-global-config",
                      f"--session-id-file={self.idfile}", *options, "--", *command]
         self.env = env if env is not None else ctx.environment
         self.use_terminal = terminal
@@ -760,11 +761,11 @@ def cgroup_names(session_id):
     return name, name + ".slice"
 
 
-def cleaned(ctx, session):
+def cleaned(ctx, session, prefix=""):
     host_prefix = ["colima", "ssh", "--profile", "membrane", "--"] if sys.platform == "darwin" else []
-    resources = (("container", "agent"), ("container", "handler"), ("network", "internal"),
-                 ("network", "external"), ("volume", "ca"))
-    check(ctx, all(run(ctx, ["docker", kind, "inspect", "membrane-" + name + "-" + session.id], expected=None).returncode != 0
+    resources = (("container", prefix + "membrane-agent"), ("container", prefix + "membrane-handler"),
+                 ("network", "membrane-internal"), ("network", "membrane-external"), ("volume", "membrane-ca"))
+    check(ctx, all(run(ctx, ["docker", kind, "inspect", name + "-" + session.id], expected=None).returncode != 0
               for kind, name in resources), session.directory.name + ": session Docker resources removed")
     check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", "/sys/fs/cgroup/" + name], expected=None).returncode == 0
               for name in cgroup_names(session.id)),
@@ -1009,7 +1010,7 @@ while [ ! -e continue ]; do sleep 0.1; done
             (directory / name).unlink()
 
     build_trace_workload(ctx)
-    run(ctx, [ctx.membrane_cmd, "--no-update", "--no-global-config",
+    run(ctx, [ctx.membrane_cmd, "--no-global-config",
               "--trace-log=" + str(ctx.workdir / "exit37.gz"), "--", "bash", "-c", "exit 37"],
         timeout=60, expected=37)
     check(ctx, True, "workload exit 37 preserved")
@@ -2055,7 +2056,10 @@ if Path.cwd() != repo:
     for directory, launch, mode in ((repo, link, 'ro'), (workspace, workspace, 'ro'), (external, external, 'rw')):
         (directory / '.membrane.yaml').write_text(json.dumps({
             'mounts': [{'type': 'git-meta', 'mode': mode}]}))
-        command = ['sudo', 'python3', '-c', '''import os, runpy, subprocess, sys
+        # Challenge readonly mounts as root. Writable Git operations must run
+        # as the agent so the host can remove newly created object directories.
+        prefix = ['sudo'] if mode == 'ro' else []
+        command = [*prefix, 'python3', '-c', '''import os, runpy, subprocess, sys
 from pathlib import Path
 p = runpy.run_path('policy-workload.py')
 repo, metadata, sibling, workspace = map(Path, sys.argv[1:5])
@@ -2135,11 +2139,12 @@ assert result.returncode != 0 and any(message in result.stderr for message in
 
     nonrepo = ctx.workdir.resolve() / 'not a repository'
     nonrepo.mkdir()
-    for kind, command in (('git-root', 'git worktree list'), ('git-meta', 'git rev-parse --git-common-dir')):
-        (nonrepo / '.membrane.yaml').write_text(json.dumps({'mounts': [{'type': kind}]}))
-        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo, expected=None)
-        check(ctx, result.returncode != 0 and f'mounts[0] type "{kind}": {command}' in result.stderr
-              and 'workload-started' not in result.stdout, f'38 {kind}: non-repository fails before workload')
+    # Automatic Git mounts must allow startup in an ordinary workspace.
+    for kinds in (('git-meta',), ('git-root',), ('git-meta', 'git-root')):
+        mounts = [{'type': kind, 'mode': 'ro'} for kind in kinds]
+        (nonrepo / '.membrane.yaml').write_text(json.dumps({'mounts': mounts}))
+        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo)
+        check(ctx, 'workload-started' in result.stdout, f'38 {", ".join(kinds)} skipped outside a repository')
 
 
 def group_39(ctx):
@@ -2341,12 +2346,14 @@ while not Path('continue').exists():
 """]
     with ExitStack() as stack:
         active = []
-        for name in ("output-a", "output-b"):
+        # A CLI prefix overrides the workspace without renaming the logs or shared resource types.
+        for name, prefix, options in (("output-a", "project-", []),
+                                      ("output-b", "cli.1-", ["--name-prefix=cli.1"])):
             directory = ctx.workdir / name
             directory.mkdir()
             (directory / "protected").write_text("fixture")
-            (directory / ".membrane.yaml").write_text("readonly: [protected]\n")
-            session = stack.enter_context(Session(ctx, directory, command))
+            (directory / ".membrane.yaml").write_text("readonly: [protected]\nname_prefix: project\n")
+            session = stack.enter_context(Session(ctx, directory, command, options=options))
             session.wait_for("ready")
             root = state / "sessions" / session.id
             for path in (root, root / "logs", root / "runtime"):
@@ -2356,7 +2363,8 @@ while not Path('continue').exists():
             check(ctx, all(any(p.startswith(prefix) for p in runtime_files) for prefix in
                            ("membrane-instructions-", "membrane-network-rules-", "membrane-policy-")),
                   name + ": generated inputs belong to the session")
-            agent = inspect(ctx, "membrane-agent-" + session.id)
+            agent = inspect(ctx, prefix + "membrane-agent-" + session.id)
+            inspect(ctx, prefix + "membrane-handler-" + session.id)
             check(ctx, all(m["Source"] not in (str(root), str(root.parent), str(root / "runtime"))
                            for m in agent["Mounts"]), name + ": session directories are not agent mounts")
             trace = root / "logs" / ("membrane-agent-" + session.id + ".jsonl.gz")
@@ -2373,10 +2381,10 @@ while not Path('continue').exists():
                   and session.process.poll() is None, name + ": trace events and diagnostics arrive live")
             check(ctx, all(p.stat().st_mode & 0o777 == 0o600 and p.stat().st_uid == os.getuid()
                            for p in (trace, log)), name + ": host owns private output files")
-            active.append((session, root, trace))
+            active.append((session, root, trace, prefix))
 
-        first, first_root, first_trace = active[0]
-        second, second_root, _ = active[1]
+        first, first_root, first_trace, _ = active[0]
+        second, second_root, _, _ = active[1]
         check(ctx, first.id != second.id, "concurrent sessions have distinct identities")
         first.release()
         first.wait()
@@ -2387,8 +2395,8 @@ while not Path('continue').exists():
         second.release()
         second.wait()
         check(ctx, first_trace.read_bytes() == retained, "later cleanup preserves earlier output")
-        for session, root, trace in active:
-            cleaned(ctx, session)
+        for session, root, trace, prefix in active:
+            cleaned(ctx, session, prefix)
             check(ctx, not (root / "runtime").exists(), "completed runtime removed")
             path = root / "logs" / ("membrane-handler-" + session.id + ".log.gz")
             with gzip.open(path, "rt") as stream:
@@ -2854,6 +2862,211 @@ print(count)
               '44 explanatory HTTP 403: ' + reason)
 
 
+# A failed push alone is inconclusive because GitHub can reject anonymous users
+# during discovery. Check the proxy's response to the write endpoint directly.
+def group_45(ctx):
+    config(ctx, """allow:
+  - dest: https://github.com
+    http:
+      - methods: [GET, HEAD]
+      - methods: [POST]
+        paths: [!glob "/*/*/git-upload-pack"]
+  - dest: https://api.github.com
+    http:
+      - methods: [GET, HEAD]
+""")
+    membrane(ctx, ["bash", "-euc", r'''
+export GIT_TERMINAL_PROMPT=0
+repo=https://github.com/octocat/Hello-World
+for suffix in '' .git; do
+    dir=/tmp/clone$suffix
+    git clone --depth=1 "$repo$suffix" "$dir"
+    git -C "$dir" fetch origin
+    git -C "$dir" pull --ff-only
+    if git -C "$dir" push --dry-run origin HEAD; then exit 1; fi
+    curl -sS -X POST "$repo$suffix/git-receive-pack" | grep -q 'Blocked by Membrane'
+done
+curl -sS -X POST "$repo/issues" | grep -q 'Blocked by Membrane'
+curl -sS -X POST https://api.github.com/repos/octocat/Hello-World/actions/workflows/test/dispatches |
+    grep -q 'Blocked by Membrane'
+'''], timeout=240)
+    check(ctx, True, "45 GitHub smart HTTP reads work and unrelated POSTs are blocked")
+
+    # The redirected request must be checked again, including a relative
+    # deny under a broader absolute glob allow.
+    config(ctx, """allow:
+  - dest: https://httpbin.org
+    http:
+      - methods: [GET]
+        paths: [/redirect-to, !glob "/anything/*/read"]
+deny:
+  - dest: https://httpbin.org/anything
+    http:
+      - paths: [!glob "*/read"]
+""")
+    result = membrane(ctx, ["curl", "-sSL", "-m", "15", "-w", "%{num_redirects} %{http_code}",
+                            "https://httpbin.org/redirect-to?url=/anything/private/read"])
+    check(ctx, result.stdout.strip().endswith("1 403") and "matched a deny rule" in result.stdout,
+          "45 redirect target receives a fresh glob deny check")
+
+
+# Test actual host sockets, since Docker metadata can show a binding that
+# never reaches the host. Both agents use identical internal service ports.
+def group_46(ctx):
+    with ExitStack() as reservations:
+        sockets = [reservations.enter_context(socket.socket()) for _ in range(4)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        local, public, raw, second = [sock.getsockname()[1] for sock in sockets]
+
+    # Route selection only. No UDP traffic is sent.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 80))
+        address = probe.getsockname()[0]
+    a, b = ctx.workdir / "first", ctx.workdir / "second"
+    a.mkdir()
+    b.mkdir()
+    (Path(ctx.environment["HOME"]) / ".membrane/config.yaml").write_text(f'publish: ["{local}:19080"]\n')
+    (a / ".membrane.yaml").write_text(f'publish: ["0.0.0.0:{public}:19080"]\ndeny: ["*"]\n')
+
+    # Gate service startup independently of the CLI. The WebSocket fixture
+    # uses the RFC 6455 example key and replies to masked, empty pings.
+    command = ["python3", "-c", r'''
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os, socket, threading, time
+from pathlib import Path
+name = Path.cwd().name.encode()
+Path("started").touch()
+while not Path("serve").exists():
+    time.sleep(.05)
+
+class Service(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.headers.get("Upgrade") == "websocket":
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            self.end_headers()
+            while self.rfile.read(6) == b"\x89\x80abcd":
+                self.wfile.write(b"\x8a\x00")
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(name)))
+        self.end_headers()
+        self.wfile.write(name)
+
+server = ThreadingHTTPServer(("0.0.0.0", 19080), Service)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+with socket.create_server(("0.0.0.0", 19081)) as listener:
+    Path("ready").touch()
+    if name == b"first":
+        with listener.accept()[0] as conn:
+            while data := conn.recv(65536):
+                conn.sendall(data)
+            conn.sendall(b"after EOF")
+        with listener.accept()[0] as conn:
+            # Release the listen socket, keeping the accepted flow alive. A new
+            # connection from the same service port must still hit the deny.
+            listener.close()
+            host, port = Path("unrelated").read_text().split()
+            for dest in ((os.environ["MEMBRANE_GATEWAY"], 8080), (host, int(port)), ("1.1.1.1", 443)):
+                for source in (0, 19081):
+                    with socket.socket() as probe:
+                        probe.settimeout(1)
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        probe.bind(("0.0.0.0", source))
+                        # The blanket deny drops SYNs. A local bind or routing
+                        # error would leave the firewall untested.
+                        try:
+                            probe.connect(dest)
+                        except socket.timeout:
+                            continue
+                        raise RuntimeError(f"outbound TCP from {source} reached {dest}")
+            conn.sendall(b"done")
+            conn.shutdown(socket.SHUT_WR)
+            if conn.recv(4, socket.MSG_WAITALL) == b"tail":
+                Path("received-tail").touch()
+    while not Path("continue").exists():
+        time.sleep(.1)
+''']
+    options = ["--no-trace", "--no-global-config=false", f"-p={raw}:19081"]
+    with socket.create_server((address, 0)) as unrelated, Session(ctx, a, command, options=options) as first:
+        (a / "unrelated").write_text(f"{address} {unrelated.getsockname()[1]}")
+        first.wait_for("started")
+        with socket.create_connection(("127.0.0.1", local), timeout=10):
+            pass
+        first.release("serve")
+        first.wait_for("ready")
+        check(ctx, True, "46 listeners precede application startup")
+
+        with Session(ctx, b, ["touch", "ran"], name="conflict",
+                     options=["--no-trace", f"--publish={second}:19080", f"-p={raw}:19081"]) as conflict:
+            output = conflict.wait(expected=1)
+            check(ctx, "publish" in output and not (b / "ran").exists(), "46 conflict prevents workload start")
+            cleaned(ctx, conflict)
+
+        with Session(ctx, b, command, options=["--no-trace", f"--publish=127.0.0.1:{second}:19080"]) as other:
+            other.release("serve")
+            other.wait_for("ready")
+            targets = [("127.0.0.1", local, b"first"), ("127.0.0.1", second, b"second")]
+            targets.append((address, public, b"first"))
+            with socket.socket() as probe:
+                probe.settimeout(2)
+                check(ctx, probe.connect_ex((address, local)) != 0, "46 implicit bind is loopback only")
+            for host, port, expected in targets:
+                with socket.create_connection((host, port), timeout=10) as client:
+                    client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    with client.makefile("rb") as stream:
+                        check(ctx, stream.read().endswith(b"\r\n\r\n" + expected), f"46 HTTP {host}:{port} reaches {expected!r}")
+
+            with socket.create_connection(("127.0.0.1", raw), timeout=10) as client, client.makefile("rb") as stream:
+                for data in (bytes(range(256)) * 512, b"next\x00\xff"):
+                    client.sendall(data)
+                    check(ctx, stream.read(len(data)) == data, "46 persistent binary TCP round trip")
+
+                client.shutdown(socket.SHUT_WR)
+                check(ctx, stream.read() == b"after EOF", "46 client half-close preserves the service response")
+
+            with socket.create_connection(("127.0.0.1", raw), timeout=15) as client, client.makefile("rb") as stream:
+                check(ctx, stream.read(4) == b"done", "46 new TCP to handler, host and internet denied even from a published source port")
+                check(ctx, stream.read(1) == b"", "46 service half-close reaches client")
+                client.sendall(b"tail")
+                client.shutdown(socket.SHUT_WR)
+                first.wait_for("received-tail", timeout=10)
+                check(ctx, True, "46 client can still send after receiving EOF")
+
+            # Leave a second HTTP connection open and idle while the WebSocket is active.
+            with socket.create_connection(("127.0.0.1", second), timeout=10) as idle, \
+                    socket.create_connection(("127.0.0.1", second), timeout=10) as ws, ws.makefile("rb") as stream:
+                idle.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with idle.makefile("rb") as response:
+                    while response.readline() not in (b"\r\n", b""):
+                        pass
+                    check(ctx, response.read(6) == b"second", "46 idle connection established")
+                ws.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                           b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                check(ctx, stream.readline().startswith(b"HTTP/1.1 101"), "46 WebSocket upgrade")
+                while stream.readline() not in (b"\r\n", b""):
+                    pass
+                for _ in range(2):
+                    ws.sendall(b"\x89\x80abcd")
+                    check(ctx, stream.read(2) == b"\x8a\x00", "46 WebSocket ping/pong")
+                    if first.process.poll() is None:
+                        first.release()
+                        first.wait()
+                check(ctx, not select.select([idle], [], [], 0)[0], "46 idle connection still open before teardown")
+                other.process.terminate()
+                other.wait(expected=None)
+                check(ctx, stream.read(1) == b"" and idle.recv(1) == b"", "46 termination closes active and idle connections")
+
+    for port in (local, public, raw, second):
+        with socket.socket() as probe:
+            probe.settimeout(2)
+            check(ctx, probe.connect_ex(("127.0.0.1", port)) != 0, f"46 listener {port} removed")
+
+
 @dataclass(frozen=True)
 class TestGroup:
     description: str
@@ -2904,6 +3117,8 @@ GROUPS = {
     41: TestGroup("private agent state, nested mount precedence and failed-copy cleanup", group_41),
     42: TestGroup("live session persistence and interrupted workloads", group_42),
     44: TestGroup("absolute-form HTTP/1 rejection and explanatory HTTP responses", group_44),
+    45: TestGroup("strict HTTP path globs, GitHub smart HTTP and redirects", group_45),
+    46: TestGroup("host TCP publication, conflicts, sessions and teardown", group_46),
 }
 
 
@@ -2981,7 +3196,7 @@ def main():
     if not args.no_warmup:
         print("=== Warmup ===", flush=True)
         try:
-            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"), "--no-update", "--no-trace",
+            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"), "--no-trace",
                                 "--no-global-config", "--", "echo", "ok"],
                          cwd=REPO_ROOT, env=environment, timeout=1800)
         except TestFailure as error:

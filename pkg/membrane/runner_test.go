@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -194,7 +195,7 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host command fixtures")
 	}
-	for _, mode := range []string{"network-only", "policy", "tracing", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
+	for _, mode := range []string{"network-only", "policy", "tracing", "old-addon", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -245,10 +246,11 @@ case "$1 $2" in
   'rm -f') if [ "$MODE" = rm-failure ]; then exit 1; fi ;;
   'container ls') if [ "$MODE" = rm-failure ]; then echo agent; fi ;;
   'run -d') printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
+  'exec handler') if [ "$MODE" = old-addon ] && [ "$3" = grep ]; then exit 1; fi ;;
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;
 esac`)
-			s, err := newSession(filepath.Join(dir, ".membrane"))
+			s, err := newSession(filepath.Join(dir, ".membrane"), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -259,7 +261,21 @@ esac`)
 			if mode == "policy" {
 				policy = filepath.Join(dir, "policy.json")
 			}
-			cleanup, _, err := startSession(context.Background(), &s, &config{}, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			cfg := &config{}
+			// An already-installed handler may ignore glob denies even after reporting ready.
+			if mode == "old-addon" {
+				cfg, err = parseConfig("fixture", []byte(`deny: [{dest: example.org, http: [{paths: [!glob "/private/*"]}]}]`))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			cleanup, _, err := startSession(context.Background(), &s, cfg, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			if mode == "old-addon" {
+				if cleanupErr := cleanup(); cleanupErr != nil || err == nil || !strings.Contains(err.Error(), "rebuild membrane-handler") {
+					t.Fatalf("unsafe legacy handler startup: %v (cleanup %v)", err, cleanupErr)
+				}
+				return
+			}
 			if mode == "unauthorized" {
 				if err == nil || !strings.Contains(err.Error(), "denied") || (os.Geteuid() != 0 && !strings.Contains(err.Error(), "install-linux.sh")) {
 					t.Fatalf("missing setup diagnostic: %v", err)
@@ -341,13 +357,24 @@ esac`)
 // survive another session's runtime cleanup without losing retained outputs.
 func TestSessionFilesIsolation(t *testing.T) {
 	dir := t.TempDir()
-	first, err := newSession(dir)
+	first, err := newSession(dir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newSession(dir)
+	second, err := newSession(dir, "app.1")
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Prefixes identify containers only. Session resources keep their stable names.
+	if first.agentContainer != "membrane-agent-"+first.id || first.handlerContainer != "membrane-handler-"+first.id ||
+		second.agentContainer != "app.1-membrane-agent-"+second.id || second.handlerContainer != "app.1-membrane-handler-"+second.id ||
+		second.internalNetwork != "membrane-internal-"+second.id || filepath.Base(second.dir) != second.id {
+		t.Fatal("unexpected session names")
+	}
+	for _, prefix := range []string{"-bad", "a/b", "a b", ".bad", "x$"} {
+		if _, err := newSession(dir, prefix); err == nil {
+			t.Errorf("accepted prefix %q", prefix)
+		}
 	}
 	if first.id == second.id || first.dir == second.dir {
 		t.Fatal("sessions share an identity or directory")
@@ -409,5 +436,60 @@ func TestSessionFilesIsolation(t *testing.T) {
 	entries, err := os.ReadDir(second.runtimeDir)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("cleanup affected the other session: %v (%v)", entries, err)
+	}
+}
+
+// A partial bind failure must release previous listeners. An idle client
+// must not keep teardown waiting for stdin or outlive the handler session.
+func TestPublishedConnectionLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hostFixtureCommand(t, dir, "docker", `
+case "$*" in
+  'inspect -f {{(index .NetworkSettings.Networks "membrane-internal-test").IPAddress}} app-membrane-agent-test') echo 192.0.2.17 ;;
+  'exec -i app-membrane-handler-test /usr/local/bin/membrane-forward 192.0.2.17:8080')
+    while read -r line; do printf '%x\r\n%s\r\n' "${#line}" "$line"; done ;;
+  *) exit 99 ;;
+esac`)
+	s := sessionNames{internalNetwork: "membrane-internal-test", agentContainer: "app-membrane-agent-test", handlerContainer: "app-membrane-handler-test"}
+	probe, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := publication{host: probe.Addr().(*net.TCPAddr).AddrPort(), port: 8080}
+	probe.Close()
+	if closeAll, err := publishPorts(context.Background(), s, []publication{m, m}); err == nil {
+		closeAll()
+		t.Fatal("conflicting publications succeeded")
+	}
+	closeAll, err := publishPorts(context.Background(), s, []publication{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll()
+	c, err := net.DialTimeout("tcp4", m.host.String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{"first", "second"} {
+		if _, err := io.WriteString(c, payload+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != payload {
+			t.Fatalf("echo: %q (%v)", got, err)
+		}
+	}
+	closeAll()
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("client not closed: %v", err)
+	}
+	if c, err := net.DialTimeout("tcp4", m.host.String(), time.Second); err == nil {
+		c.Close()
+		t.Fatal("listener survived teardown")
 	}
 }

@@ -29,11 +29,20 @@ func resolveMounts(workspace string, configured []directoryMount) ([]directoryMo
 				command = "git rev-parse --git-common-dir"
 			}
 			cmd := exec.Command("git", append([]string{"-C", workspace}, args...)...)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
 			out, err := cmd.Output()
 			if err != nil {
-				return nil, fmt.Errorf("%s: %s: %w: %s", source, command, err, strings.TrimSpace(stderr.String()))
+				msg := strings.TrimSpace(stderr.String())
+				// Only skip when Git searched up to a ceiling or filesystem
+				// boundary. A broken .git file can also produce exit 128.
+				if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 128 &&
+					(msg == "fatal: not a git repository (or any of the parent directories): .git" ||
+						strings.HasPrefix(msg, "fatal: not a git repository (or any parent up to mount point ")) {
+					continue
+				}
+				return nil, fmt.Errorf("%s: %s: %w: %s", source, command, err, msg)
 			}
 			if mount.Type == "git-meta" {
 				// Only the final newline belongs to Git; whitespace before it

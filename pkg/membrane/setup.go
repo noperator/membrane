@@ -183,8 +183,8 @@ func update(repoDir string) error {
 	return err
 }
 
-// ensureImages finishes pending updates, otherwise building only missing images.
-func ensureImages(repoDir string) error {
+// ensureImages only retries pending rebuilds on explicit updates.
+func ensureImages(repoDir string, updateRequested bool) error {
 	pending := repoDir + ".rebuild"
 	info, err := os.Lstat(pending)
 	if err != nil && !os.IsNotExist(err) {
@@ -193,7 +193,7 @@ func ensureImages(repoDir string) error {
 	if err == nil && !info.IsDir() {
 		return fmt.Errorf("expected rebuild marker directory at %s", pending)
 	}
-	if err == nil && onMain(repoDir) {
+	if updateRequested && err == nil && onMain(repoDir) {
 		if err := buildImages(repoDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: image rebuild failed, will retry: %v\n", err)
 		} else if err := os.Remove(pending); err != nil && !os.IsNotExist(err) {
