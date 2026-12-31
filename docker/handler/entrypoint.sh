@@ -149,6 +149,13 @@ else
     ALLOWED_ELEMENTS=""
 fi
 
+# Only replies to handler-initiated connections from published agent ports
+# may bypass transport denies. New outbound flows still go through deny.
+PUBLISHED_REPLIES=""
+if [ -n "${MEMBRANE_PUBLISHED_PORTS:-}" ]; then
+    PUBLISHED_REPLIES="iifname \"$INTERNAL_IF\" fib daddr type local ct direction reply ct state established tcp sport { $MEMBRANE_PUBLISHED_PORTS } return"
+fi
+
 # Set up nftables
 nft -f - <<EOF
 table ip membrane
@@ -174,6 +181,7 @@ table ip membrane {
         type filter hook prerouting priority -150; policy accept;
         # The local DNS control service still applies the allow list itself.
         iifname "$INTERNAL_IF" fib daddr type local udp dport 53 return
+        $PUBLISHED_REPLIES
         iifname "$INTERNAL_IF" jump deny
     }
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -435,5 +436,60 @@ func TestSessionFilesIsolation(t *testing.T) {
 	entries, err := os.ReadDir(second.runtimeDir)
 	if err != nil || len(entries) != 2 {
 		t.Fatalf("cleanup affected the other session: %v (%v)", entries, err)
+	}
+}
+
+// A partial bind failure must release previous listeners. An idle client
+// must not keep teardown waiting for stdin or outlive the handler session.
+func TestPublishedConnectionLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hostFixtureCommand(t, dir, "docker", `
+case "$*" in
+  'inspect -f {{(index .NetworkSettings.Networks "membrane-internal-test").IPAddress}} app-membrane-agent-test') echo 192.0.2.17 ;;
+  'exec -i app-membrane-handler-test /usr/local/bin/membrane-forward 192.0.2.17:8080')
+    while read -r line; do printf '%x\r\n%s\r\n' "${#line}" "$line"; done ;;
+  *) exit 99 ;;
+esac`)
+	s := sessionNames{internalNetwork: "membrane-internal-test", agentContainer: "app-membrane-agent-test", handlerContainer: "app-membrane-handler-test"}
+	probe, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := publication{host: probe.Addr().(*net.TCPAddr).AddrPort(), port: 8080}
+	probe.Close()
+	if closeAll, err := publishPorts(context.Background(), s, []publication{m, m}); err == nil {
+		closeAll()
+		t.Fatal("conflicting publications succeeded")
+	}
+	closeAll, err := publishPorts(context.Background(), s, []publication{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll()
+	c, err := net.DialTimeout("tcp4", m.host.String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{"first", "second"} {
+		if _, err := io.WriteString(c, payload+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(c, got); err != nil || string(got) != payload {
+			t.Fatalf("echo: %q (%v)", got, err)
+		}
+	}
+	closeAll()
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("client not closed: %v", err)
+	}
+	if c, err := net.DialTimeout("tcp4", m.host.String(), time.Second); err == nil {
+		c.Close()
+		t.Fatal("listener survived teardown")
 	}
 }

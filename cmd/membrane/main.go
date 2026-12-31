@@ -20,6 +20,7 @@ func main() {
 	readonly := flag.StringArrayP("readonly", "r", []string{}, "readonly pattern (repeatable)")
 	allow := flag.StringArrayP("allow", "a", []string{}, "allow rule: hostname, IP, CIDR, or URL (repeatable)")
 	arg := flag.StringArray("arg", []string{}, "extra docker run argument (repeatable)")
+	publish := flag.StringArrayP("publish", "p", nil, "publish TCP [host_address:]host_port:agent_port (repeatable, default 127.0.0.1)")
 	namePrefix := flag.String("name-prefix", "", "container name prefix")
 	dnsResolver := flag.String("dns-resolver", "", "DNS resolver (overrides config file)")
 	sessionIDFile := flag.String("session-id-file", "", "write session ID to this file on startup (for test harnesses)")
@@ -31,7 +32,7 @@ func main() {
 		optionFlags.AddFlag(flag.Lookup(name))
 	}
 	configFlags := flag.NewFlagSet("", flag.ContinueOnError)
-	for _, name := range []string{"sealed", "readonly", "allow", "arg", "dns-resolver", "name-prefix"} {
+	for _, name := range []string{"sealed", "readonly", "allow", "arg", "dns-resolver", "name-prefix", "publish"} {
 		configFlags.AddFlag(flag.Lookup(name))
 	}
 	flag.Usage = func() {
@@ -49,6 +50,10 @@ func main() {
 	for _, arg := range os.Args[1:] {
 		if arg == "--" {
 			break
+		}
+		if len(*publish) > 0 && strings.HasPrefix(arg, "-p") && !strings.HasPrefix(arg, "-p=") {
+			fmt.Fprintln(os.Stderr, "membrane: use -p=[host_address:]host_port:agent_port")
+			os.Exit(1)
 		}
 		if !strings.HasPrefix(arg, "-") {
 			fmt.Fprintf(os.Stderr, "membrane: unexpected argument %q\n", arg)
@@ -70,6 +75,7 @@ func main() {
 		Allow:       *allow,
 		Args:        *arg,
 		NamePrefix:  *namePrefix,
+		Publish:     *publish,
 		DNSResolver: *dnsResolver,
 	}
 

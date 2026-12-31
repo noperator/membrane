@@ -760,3 +760,26 @@ func TestLoadConfigUsesApprovedBytes(t *testing.T) {
 		t.Fatalf("must trust the parsed snapshot: store=%+v err=%v", store, err)
 	}
 }
+
+// Empty hosts and zero ports can create wildcard or random listeners.
+// Invalid list entries must fail rather than silently dropping a mapping.
+func TestPublishConfig(t *testing.T) {
+	for _, value := range []string{
+		"null", "[null]", "[{}]", "[':80:80']", "['localhost:80:80']", "['80']",
+		"['0:80']", "['80:0']", "['65536:1']", "['1:65536']", "['80:80/udp']",
+		"['80-81:80']", "['80:90-91']", "['bad:1:2:3']", "['80:80', null]",
+	} {
+		if _, err := parseConfig("fixture", []byte("publish: "+value)); err == nil {
+			t.Errorf("accepted publish: %s", value)
+		}
+	}
+	cfg, err := parseConfig("fixture", []byte(`publish: ["9120:8080", "0.0.0.0:1:65535", "[::1]:9090:80"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"127.0.0.1:9120", "0.0.0.0:1", "[::1]:9090"} {
+		if cfg.Publish[i].host.String() != want || cfg.Publish[i].port != []uint16{8080, 65535, 80}[i] {
+			t.Fatalf("incorrect listener or destination: %+v", cfg.Publish[i])
+		}
+	}
+}

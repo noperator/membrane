@@ -306,6 +306,16 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 			"-e", "MEMBRANE_POLICY_ROOTS=/policy-roots")
 	}
 
+	if len(cfg.Publish) != 0 {
+		var ports []string
+		for _, mapping := range cfg.Publish {
+			port := strconv.Itoa(int(mapping.port))
+			if !slices.Contains(ports, port) {
+				ports = append(ports, port)
+			}
+		}
+		handlerArgs = append(handlerArgs, "-e", "MEMBRANE_PUBLISHED_PORTS="+strings.Join(ports, ","))
+	}
 	handlerArgs = append(handlerArgs, handlerImageName)
 
 	if out, err := exec.CommandContext(ctx, "docker", handlerArgs...).CombinedOutput(); err != nil {
@@ -366,6 +376,13 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 				"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler)\nHandler logs:\n%s", logs)
 		}
 		time.Sleep(time.Second)
+	}
+
+	if len(cfg.Publish) != 0 {
+		if err := exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
+			"/usr/local/bin/membrane-forward", "--check").Run(); err != nil {
+			return cleanup, "", fmt.Errorf("handler lacks TCP publishing support; rebuild membrane-handler: %w", err)
+		}
 	}
 
 	// An older addon silently treats a glob deny as a literal prefix.

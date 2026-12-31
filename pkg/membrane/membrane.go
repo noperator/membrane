@@ -22,6 +22,7 @@ type CLIOverrides struct {
 	Readonly    []string
 	Allow       []string // raw strings, parsed via ParseAllowEntry
 	Args        []string
+	Publish     []string
 	NamePrefix  string
 	DNSResolver string
 }
@@ -81,6 +82,13 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 	cfg.Sealed = append(cfg.Sealed, cli.Sealed...)
 	cfg.Readonly = append(cfg.Readonly, cli.Readonly...)
 	cfg.Args = append(cfg.Args, cli.Args...)
+	for _, entry := range cli.Publish {
+		var mapping publication
+		if err := mapping.UnmarshalText([]byte(entry)); err != nil {
+			return err
+		}
+		cfg.Publish = append(cfg.Publish, mapping)
+	}
 	for _, entry := range cli.Allow {
 		rule, err := ParseAllowEntry(entry)
 		if err != nil {
@@ -241,6 +249,13 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 		return err
 	}
 
+	if len(cfg.Publish) != 0 {
+		closePorts, err := publishPorts(ctx, s, cfg.Publish)
+		if err != nil {
+			return err
+		}
+		defer closePorts()
+	}
 	return runAgent(ctx, s, args)
 }
 

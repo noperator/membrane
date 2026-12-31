@@ -74,6 +74,7 @@ Config:
       --arg stringArray        extra docker run argument (repeatable)
       --dns-resolver string    DNS resolver (overrides config file)
       --name-prefix string     container name prefix
+  -p, --publish stringArray    publish TCP [host_address:]host_port:agent_port (repeatable, default 127.0.0.1)
   -s, --sealed stringArray     sealed pattern (repeatable)
   -r, --readonly stringArray   readonly pattern (repeatable)
 ```
@@ -230,7 +231,7 @@ exec  ls: ls -lh blog.html
 Configuration is YAML and works at two levels:
 
 - **Global** (`~/.membrane/config.yaml`): Applies to every workspace. Written from the default template on first run. Edit this to set your additional mounts, persistence, baseline allow and deny lists, sealed patterns, and readonly patterns. `--no-global-config` skips this entire global configuration and otherwise relies on a local workspace configuration.
-- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. Nonempty workspace values for `dns_resolver` and `name_prefix` override their global settings. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
+- **Workspace** (`.membrane.yaml` in the primary workspace): Loaded only after approval. Workspace lists append to global lists. Nonempty workspace values for `dns_resolver` and `name_prefix` override their global settings. Only the global configuration sets `ssl_insecure`. An untrusted or changed workspace config prompts for approval. Trust permits host-side Docker arguments, environment expansion, port publishing, and additional mounts. Approvals live on the host in `~/.membrane/trusted-workspaces.yaml`.
 
 ```yaml
 # `mounts` selects additional existing directories at canonical host paths. The
@@ -246,6 +247,13 @@ mounts:
   - type: git-meta
     mode: ro
   - path: ../shared-library
+
+# `publish` binds TCP ports on the host running the CLI. The agent
+# service should listen on 0.0.0.0; a loopback-only service is unreachable.
+publish:
+  - "9120:9120"              # same as --publish=127.0.0.1:9120:9120
+  - "127.0.0.1:8642:8080"    # host port 8642 to agent port 8080
+  # - "0.0.0.0:9000:9000"    # exposes the service on all host IPv4 interfaces
 
 # `persist` mirrors absolute paths under ~/.membrane/sessions/<id>/artifacts/.
 # Directories end with a slash. Other paths are regular files.

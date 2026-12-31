@@ -18,6 +18,7 @@ import (
 )
 
 type config struct {
+	Publish     []publication    `yaml:"publish"`
 	NamePrefix  string           `yaml:"name_prefix"`
 	DNSResolver string           `yaml:"dns_resolver"`
 	SSLInsecure bool             `yaml:"ssl_insecure"`
@@ -349,6 +350,7 @@ func loadConfig(workspaceDir string, skipGlobal bool) (*config, error) {
 			base.Readonly = append(base.Readonly, workspace.Readonly...)
 			base.Mounts = append(base.Mounts, workspace.Mounts...)
 			base.Args = append(base.Args, workspace.Args...)
+			base.Publish = append(base.Publish, workspace.Publish...)
 			base.Allow = append(base.Allow, workspace.Allow...)
 			base.Deny = append(base.Deny, workspace.Deny...)
 			base.Persist = append(base.Persist, workspace.Persist...)
@@ -380,10 +382,23 @@ func parseConfig(filename string, data []byte) (*config, error) {
 	var entries struct {
 		Deny    []*NetworkRule         `yaml:"deny"`
 		Mounts  []map[string]yaml.Node `yaml:"mounts"`
+		Publish yaml.Node              `yaml:"publish"`
 		Persist yaml.Node              `yaml:"persist"`
 	}
 	if err := yaml.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", filename, err)
+	}
+	if node := entries.Publish; node.Kind != 0 {
+		if node.Kind != yaml.SequenceNode {
+			return nil, fmt.Errorf("parse %s: publish must be a list", filename)
+		}
+		// YAML nulls can disappear from the decoded list and empty maps
+		// can silently produce a zero-valued listener.
+		for i, value := range node.Content {
+			if value.ShortTag() != "!!str" || value.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("parse %s: publish[%d] must be a port mapping string", filename, i)
+			}
+		}
 	}
 	if node := entries.Persist; node.Kind != 0 {
 		if node.Kind != yaml.SequenceNode {
