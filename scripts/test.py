@@ -2056,7 +2056,10 @@ if Path.cwd() != repo:
     for directory, launch, mode in ((repo, link, 'ro'), (workspace, workspace, 'ro'), (external, external, 'rw')):
         (directory / '.membrane.yaml').write_text(json.dumps({
             'mounts': [{'type': 'git-meta', 'mode': mode}]}))
-        command = ['sudo', 'python3', '-c', '''import os, runpy, subprocess, sys
+        # Challenge readonly mounts as root. Writable Git operations must run
+        # as the agent so the host can remove newly created object directories.
+        prefix = ['sudo'] if mode == 'ro' else []
+        command = [*prefix, 'python3', '-c', '''import os, runpy, subprocess, sys
 from pathlib import Path
 p = runpy.run_path('policy-workload.py')
 repo, metadata, sibling, workspace = map(Path, sys.argv[1:5])
