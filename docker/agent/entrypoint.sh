@@ -60,9 +60,9 @@ unset MEMBRANE_AGENT_ID
 if [ "$MEMBRANE_DIND" = "1" ] && command -v dockerd >/dev/null 2>&1; then
     dockerd --add-runtime=crun=/usr/bin/crun --default-runtime=crun \
         >/var/log/dockerd.log 2>&1 &
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 300); do
         [ -S /var/run/docker.sock ] && break
-        sleep 1
+        sleep 0.1
     done
     [ -S /var/run/docker.sock ] || echo "Warning: Docker daemon failed to start" >&2
 fi

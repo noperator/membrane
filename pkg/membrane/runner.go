@@ -359,23 +359,19 @@ func startSession(ctx context.Context, s *sessionNames, cfg *config, trace bool,
 		return cleanup, "", fmt.Errorf("connect handler to internal network: %s: %w", out, err)
 	}
 
-	// Wait for handler ready signal (timeout 30s).
-	for i := 0; i < 30; i++ {
-		if err := ctx.Err(); err != nil {
-			return cleanup, "", err
+	// Wait for handler readiness inside the container so each poll is local.
+	// Bound both the CLI and the remote process, which can outlive docker exec.
+	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(readyCtx, "docker", "exec", s.handlerContainer,
+		"timeout", "30", "sh", "-ec", `until test "$1" /tmp/handler-ready; do sleep 0.1; done`,
+		"wait-ready", readyTest).Run(); err != nil {
+		if ctx.Err() != nil {
+			return cleanup, "", ctx.Err()
 		}
-		if exec.CommandContext(ctx, "docker", "exec", s.handlerContainer,
-			"test", readyTest, "/tmp/handler-ready").Run() == nil {
-			break
-		}
-		running, _ := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Running}}", s.handlerContainer).Output()
-		if i == 29 || strings.TrimSpace(string(running)) != "true" {
-			logs, _ := exec.CommandContext(ctx, "docker", "logs",
-				s.handlerContainer).CombinedOutput()
-			return cleanup, "", fmt.Errorf(
-				"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler)\nHandler logs:\n%s", logs)
-		}
-		time.Sleep(time.Second)
+		logs, _ := exec.CommandContext(ctx, "docker", "logs", s.handlerContainer).CombinedOutput()
+		return cleanup, "", fmt.Errorf(
+			"handler exited or did not become ready within 30s (after an upgrade, rebuild membrane-handler): %w\nHandler logs:\n%s", err, logs)
 	}
 
 	if len(cfg.Publish) != 0 {

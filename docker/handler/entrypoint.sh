@@ -19,9 +19,9 @@ nonlo_count() {
 }
 
 # Wait for both interfaces
-for i in $(seq 1 15); do
+for i in $(seq 1 150); do
     [ "$(nonlo_count)" -ge 2 ] && break
-    sleep 1
+    sleep 0.1
 done
 [ "$(nonlo_count)" -ge 2 ] ||
     {
@@ -311,17 +311,17 @@ supervise mitmproxy "$MITMPROXY_PID"
 # (timeout 15s). The port-bind alone is insufficient — mitmproxy
 # accepts connections at the kernel level before the addon's
 # _load_rules() and module initialization complete.
-for i in $(seq 1 15); do
+for i in $(seq 1 150); do
     check_children
-    if (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null &&
-        [ -f /tmp/mitmproxy-addon-loaded ]; then
+    if [ -f /tmp/mitmproxy-addon-loaded ] &&
+        (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null; then
         break
     fi
-    if [ "$i" -eq 15 ]; then
+    if [ "$i" -eq 150 ]; then
         echo "ERROR: mitmproxy did not become ready within 15s"
         exit 1
     fi
-    sleep 1
+    sleep 0.1
 done
 echo "mitmproxy ready."
 
