@@ -2136,11 +2136,12 @@ assert result.returncode != 0 and any(message in result.stderr for message in
 
     nonrepo = ctx.workdir.resolve() / 'not a repository'
     nonrepo.mkdir()
-    for kind, command in (('git-root', 'git worktree list'), ('git-meta', 'git rev-parse --git-common-dir')):
-        (nonrepo / '.membrane.yaml').write_text(json.dumps({'mounts': [{'type': kind}]}))
-        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo, expected=None)
-        check(ctx, result.returncode != 0 and f'mounts[0] type "{kind}": {command}' in result.stderr
-              and 'workload-started' not in result.stdout, f'38 {kind}: non-repository fails before workload')
+    # Automatic Git mounts must allow startup in an ordinary workspace.
+    for kinds in (('git-meta',), ('git-root',), ('git-meta', 'git-root')):
+        mounts = [{'type': kind, 'mode': 'ro'} for kind in kinds]
+        (nonrepo / '.membrane.yaml').write_text(json.dumps({'mounts': mounts}))
+        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo)
+        check(ctx, 'workload-started' in result.stdout, f'38 {", ".join(kinds)} skipped outside a repository')
 
 
 def group_39(ctx):
