@@ -66,6 +66,7 @@ func Reset(components string) error {
 	}
 
 	if doC {
+		sessionVolumeName := regexp.MustCompile(`^membrane-session-[0-9a-f]{16}$`)
 		// Remove workloads first, before releasing handler enforcement. The
 		// session volume survives an interrupted run and identifies its cgroup.
 		for _, role := range []string{"agent", "handler", "link", "external", "session"} {
@@ -82,7 +83,7 @@ func Reset(components string) error {
 			}
 			for _, id := range strings.Fields(string(out)) {
 				if role == "session" {
-					if ok, _ := regexp.MatchString("^membrane-session-[0-9a-f]{16}$", id); !ok {
+					if !sessionVolumeName.MatchString(id) {
 						return fmt.Errorf("unexpected session volume %q", id)
 					}
 					s := sessionNames{id: strings.TrimPrefix(id, "membrane-session-")}

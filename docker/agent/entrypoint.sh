@@ -10,7 +10,10 @@ for _ in {1..300}; do
     [[ -f /membrane-session/runtime-ready ]] && break
     sleep .1
 done
-[[ -f /membrane-session/runtime-ready ]] || { echo "Runtime verification timed out" >&2; exit 1; }
+[[ -f /membrane-session/runtime-ready ]] || {
+    echo "Runtime verification timed out" >&2
+    exit 1
+}
 
 ip route replace default via "$MEMBRANE_GATEWAY"
 
@@ -77,7 +80,10 @@ for _ in {1..300}; do
     kill -0 "$daemon" 2>/dev/null || break
     sleep .1
 done
-docker info >/dev/null 2>&1 || { cat /var/log/dockerd.log >&2; exit 1; }
+docker info >/dev/null 2>&1 || {
+    cat /var/log/dockerd.log >&2
+    exit 1
+}
 
 if [ -n "$MEMBRANE_TITLE" ]; then
     { echo -ne "\e]2;${MEMBRANE_TITLE}\007" >/dev/tty; } 2>/dev/null || true
@@ -92,6 +98,6 @@ if [[ ${MEMBRANE_MACOS_DOCKER_DESKTOP:-} == 1 ]]; then
     # capsh --user changes credentials but inherits root's HOME.
     export HOME=/home/agent
     exec /usr/sbin/capsh --inh="$caps" --drop="$drop" --keep=1 --user=agent --addamb="$caps" \
-        -- -c 'exec "${@:-bash}"' -- "$@"
+        -- -c 'exec "$@"' -- "${@:-bash}"
 fi
-exec /usr/sbin/capsh --drop="$drop" -- -c 'exec /usr/sbin/gosu agent "${@:-bash}"' -- "$@"
+exec /usr/sbin/capsh --drop="$drop" -- -c 'exec /usr/sbin/gosu agent "$@"' -- "${@:-bash}"
