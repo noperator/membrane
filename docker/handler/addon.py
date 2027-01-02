@@ -435,8 +435,7 @@ def responseheaders(flow: mhttp.HTTPFlow) -> None:
     flow.response.stream = True
 
 
-# Signal to entrypoint.sh that the addon has fully loaded.
-# Must come at the bottom of the module — anything after this line
-# would not be initialized when the file appears.
-with open("/tmp/mitmproxy-addon-loaded", "w") as marker:
-    marker.write("path-glob\n")
+def running() -> None:
+    # mitmproxy invokes this after loading addons and setting up listeners.
+    with open("/tmp/mitmproxy-addon-loaded", "w") as marker:
+        marker.write("path-glob\n")

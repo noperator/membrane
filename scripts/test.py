@@ -2400,7 +2400,11 @@ while not Path('continue').exists():
             check(ctx, not (root / "runtime").exists(), "completed runtime removed")
             path = root / "logs" / ("membrane-handler-" + session.id + ".log.gz")
             with gzip.open(path, "rt") as stream:
-                check(ctx, bool(stream.read()), "handler diagnostics retain their gzip text format")
+                log = stream.read()
+            # A local TCP readiness probe could fail SO_ORIGINAL_DST just
+            # after startup and leave this run green despite the race.
+            check(ctx, "Handler ready." in log and "Transparent mode failure" not in log,
+                  "compressed handler log confirms clean transparent proxy startup")
             check(ctx, path.stat().st_mode & 0o777 == 0o600, "compressed diagnostics remain private")
 
     for name, options in (("no-trace", ["--no-trace"]),

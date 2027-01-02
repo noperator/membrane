@@ -307,16 +307,11 @@ PYTHONUNBUFFERED=1 MEMBRANE_NETWORK_RULES_FILE="$NETWORK_RULES_FILE" mitmdump \
 MITMPROXY_PID=$!
 supervise mitmproxy "$MITMPROXY_PID"
 
-# Wait for mitmproxy to bind its port AND finish loading the addon
-# (timeout 15s). The port-bind alone is insufficient — mitmproxy
-# accepts connections at the kernel level before the addon's
-# _load_rules() and module initialization complete.
+# A direct TCP probe has no original NAT destination and can make the
+# transparent proxy abort startup. The addon signals after listener setup.
 for i in $(seq 1 150); do
     check_children
-    if [ -f /tmp/mitmproxy-addon-loaded ] &&
-        (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null; then
-        break
-    fi
+    [ -s /tmp/mitmproxy-addon-loaded ] && break
     if [ "$i" -eq 150 ]; then
         echo "ERROR: mitmproxy did not become ready within 15s"
         exit 1
