@@ -366,20 +366,60 @@ def group_12(ctx):
                  'https://httpbin.org' + path)
 
 
+def https_policy(ctx, *, by_ip=False, port=443, path="/anything/posts"):
+    # The peer needs an address before the CLI parses a /32 rule. Pre-create
+    # the handler's external bridge and let Docker DNS resolve the peer alias.
+    # The agent still has only its normal, isolated internal network.
+    host = "origin.test"
+    network = ctx.workdir.name
+    with ExitStack() as cleanup:
+        run(ctx, ["docker", "network", "create", network])
+        cleanup.callback(run, ctx, ["docker", "network", "rm", network])
+        peer = run(ctx, ["docker", "run", "-d", "--runtime=runc", "--network", network,
+                         "--network-alias", host, "-w", "/tmp", "--entrypoint=python3",
+                         "membrane-handler", "-c", (REPO_ROOT / "scripts/testdata/https-peer.py").read_text(),
+                         host, str(port)]).stdout.strip()
+        cleanup.callback(run, ctx, ["docker", "rm", "-f", peer])
+        ip = inspect(ctx, peer)["NetworkSettings"]["Networks"][network]["IPAddress"]
+        cert = run(ctx, ["docker", "exec", peer, "timeout", "10", "sh", "-ec",
+                         "until test -f ready; do sleep .1; done; cat cert.pem"]).stdout
+        config(ctx, json.dumps({"dns_resolver": "127.0.0.11", "allow": [
+            {"dest": ip if by_ip else host, "http": [{"methods": ["GET"], "paths": [path]}]}]}))
+        env = session_docker_env(ctx, external=network)
+        with Session(ctx, ctx.workdir, ["sh", "-ec",
+                     "touch ready; until test -f continue; do sleep .1; done"],
+                     env=env) as session:
+            session.wait_for("ready")
+            handler = "membrane-handler-" + session.id
+            source = inspect(ctx, handler)["NetworkSettings"]["Networks"][network]["IPAddress"]
+            # Trust only the disposable origin in this handler. The client
+            # still verifies the intercepted certificate against the session CA.
+            run(ctx, ["docker", "exec", "-i", handler, "sh", "-ec",
+                      'cat >> "$(python3 -m certifi)"'], input=cert)
+            curl = ["docker", "exec", "--user", "agent", "membrane-agent-" + session.id,
+                    "curl", "-sS", "-m", "5", "-w", "%{http_code} %{remote_ip}"]
+            if by_ip:
+                curl += ["--resolve", f"{host}:{port}:{ip}"]
+            for method, target, status in (("GET", path + "/", 200), ("GET", "/", 403),
+                                           ("POST", path + "/", 403)):
+                response = run(ctx, [*curl, "-X", method, f"https://{host}:{port}{target}"])
+                body, _, result = response.stdout.rpartition("\n")
+                check(ctx, result == f"{status} {ip}" and
+                      (body == "fixture response" if status == 200 else body.startswith("Blocked by Membrane:")),
+                      f"{method} {target} on {ip}:{port} returned {status} and expected body")
+            if not by_ip:
+                names = run(ctx, ["docker", "exec", handler, "cat", "/tmp/membrane-dns-map.json"])
+                check(ctx, json.loads(names.stdout).get(ip) == host, "handler DNS proxy resolved the origin")
+            session.release()
+            session.wait()
+        authority = host if port == 443 else f"{host}:{port}"
+        requests = run(ctx, ["docker", "logs", peer]).stdout.splitlines()
+        check(ctx, requests == [f"{source} {host} {authority} GET {path}/"],
+              "only the allowed request reached the peer with the expected handler IP, SNI and Host")
+
+
 def group_13(ctx):
-    config(ctx, """allow:
-  - dest: httpbin.org
-    http:
-      - methods: [GET]
-        paths:
-          - /anything/posts
-""")
-    http(ctx, '13A host-type http rules GET /anything/posts/ allowed', '200',
-         'https://httpbin.org/anything/posts/')
-    http(ctx, '13B host-type http rules GET / blocked', '403',
-         'https://httpbin.org/')
-    http(ctx, '13C host-type http rules POST /anything/posts/ blocked', '403',
-         'https://httpbin.org/anything/posts/', method='POST')
+    https_policy(ctx)
 
 
 def group_14(ctx):
@@ -387,20 +427,7 @@ def group_14(ctx):
 
 
 def group_15(ctx):
-    ip = socket.gethostbyname('httpbin.org')
-    config(ctx, f"""allow:
-  - dest: {ip}
-    http:
-      - methods: [GET]
-        paths:
-          - /anything/posts
-""")
-    http(ctx, '15A CIDR http rules GET /anything/posts/ allowed', '200',
-         'https://httpbin.org/anything/posts/', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
-    http(ctx, '15B CIDR http rules GET / blocked', '403',
-         'https://httpbin.org/', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
-    http(ctx, '15C CIDR http rules POST /anything/posts/ blocked (wrong method)', '403',
-         'https://httpbin.org/anything/posts/', method='POST', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
+    https_policy(ctx, by_ip=True)
 
 
 def group_16(ctx):
@@ -523,17 +550,7 @@ def group_21(ctx):
 
 
 def group_22(ctx):
-    config(ctx, """allow:
-  - dest: portquiz.takao-tech.com
-    http:
-      - methods: [GET]
-        paths:
-          - /allowed
-""")
-    http(ctx, '22A http rules enforced on non-standard port 8443', '403',
-         'https://portquiz.takao-tech.com:8443/')
-    http(ctx, '22B http rules allow correct path on non-standard port 8443', 'HTTP',
-         'https://portquiz.takao-tech.com:8443/allowed/')
+    https_policy(ctx, port=8443, path="/allowed")
 
 
 def group_23(ctx):
@@ -750,7 +767,7 @@ def build_session_workload(ctx):
         env=dict(ctx.environment, CGO_ENABLED="0", GOOS="linux", GOARCH=arch))
 
 
-def session_docker_env(ctx):
+def session_docker_env(ctx, *, external=None):
     # Pass through to real Docker. Hold one start to inspect pre-workload state;
     # separately remove policy capabilities to exercise a real loader failure.
     wrapper = ctx.workdir / "bin"
@@ -769,6 +786,8 @@ if artifacts and args[0] == "rm" and args[-1].startswith("membrane-handler-"):
     logs = subprocess.run([{shutil.which("docker")!r}, "logs", args[-1]], capture_output=True, text=True)
     (Path(artifacts) / "failed-handler.log").write_text(logs.stdout + logs.stderr)
 if args[0] == "run" and "--name" in args and "membrane-handler" in args and "--cgroupns=private" in args:
+    if {external!r}:
+        args[args.index("--network") + 1] = {external!r}
     if os.getenv("FAIL_BPF"):
         args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
     if os.getenv("TEST_LSM_FILE"):
