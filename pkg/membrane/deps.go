@@ -2,6 +2,7 @@ package membrane
 
 import (
 	"bufio"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,74 +17,41 @@ import (
 // ensureDeps checks that all required dependencies are installed,
 // configured, and running. Runs at startup after ensureRepo.
 func ensureDeps(repoDir string) error {
+	var err error
 	if runtime.GOOS == "darwin" {
-		return ensureDepsDarwin(repoDir)
+		err = ensureDepsDarwin(repoDir)
+	} else {
+		err = ensureDepsLinux(repoDir)
 	}
-	return ensureDepsLinux(repoDir)
-}
-
-// ensureDepsDarwin checks macOS-specific deps: colima, docker CLI,
-// membrane Colima profile configured, and Colima running.
-func ensureDepsDarwin(repoDir string) error {
-	// Phase 1: Installation
-	if err := checkBinary("colima", "scripts/install-macos.sh", repoDir); err != nil {
+	if err != nil {
 		return err
 	}
+	if err := checkRunsc(); err != nil {
+		script := "scripts/install-linux.sh"
+		if runtime.GOOS == "darwin" {
+			script = "scripts/install-macos.sh"
+		}
+		if err := offerInstall(err.Error(), script, repoDir); err != nil {
+			return err
+		}
+		return checkRunsc()
+	}
+	return nil
+}
+
+func ensureDepsDarwin(repoDir string) error {
 	if err := checkBinary("docker", "scripts/install-macos.sh", repoDir); err != nil {
 		return err
 	}
-
-	// Phase 2: Configuration — profile exists (safe without daemon)
-	out, err := exec.Command("colima", "list", "-j").Output()
-	profileFound := false
-	if err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			var profile struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal([]byte(line), &profile) == nil && profile.Name == "membrane" {
-				profileFound = true
-				break
-			}
-		}
+	out, err := exec.Command("docker", "info", "--format", "{{.OperatingSystem}} {{.CgroupDriver}} {{.CgroupVersion}}").Output()
+	if err != nil || strings.TrimSpace(string(out)) != "Docker Desktop cgroupfs 2" {
+		return fmt.Errorf("start Docker Desktop with cgroup v2 and cgroupfs (desktop-linux)")
 	}
-	if !profileFound {
-		return offerInstall(
-			"Colima 'membrane' profile not found.",
-			"scripts/install-macos.sh",
-			repoDir,
-		)
-	}
-
-	// Phase 3: Running — must be up before we can check sysbox
-	if err := exec.Command("colima", "status", "--profile", "membrane").Run(); err != nil {
-		if err := offerStart(
-			"Colima 'membrane' profile is not running.",
-			func() error {
-				return exec.Command("colima", "start",
-					"--profile", "membrane",
-					"--activate=false",
-				).Run()
-			},
-		); err != nil {
-			return err
-		}
-	}
-
-	// Phase 4: Configuration — sysbox registered (safe now, Colima is up)
-	if err := checkSysbox(); err != nil {
-		return offerInstall(
-			err.Error(),
-			"scripts/install-macos.sh",
-			repoDir,
-		)
-	}
-
 	return nil
 }
 
 // ensureDepsLinux checks Linux-specific deps: docker CLI,
-// sysbox configured, and Docker daemon running.
+// cgroup permissions and Docker daemon running.
 func ensureDepsLinux(repoDir string) error {
 	// Phase 1: Installation
 	if err := checkBinary("docker", "scripts/install-linux.sh", repoDir); err != nil {
@@ -102,7 +70,7 @@ func ensureDepsLinux(repoDir string) error {
 		}
 	}
 
-	// Check for partial installations even when Sysbox was installed independently.
+	// Check for partial installations before creating a session.
 	if os.Geteuid() != 0 {
 		grant := fmt.Sprintf("/etc/sudoers.d/membrane-%d", os.Getuid())
 		if err := checkCgroupSetup(cgroupHelper, grant); err != nil {
@@ -116,13 +84,8 @@ func ensureDepsLinux(repoDir string) error {
 			if err := checkCgroupSetup(cgroupHelper, grant); err != nil {
 				return fmt.Errorf("incomplete Linux setup: %w", err)
 			}
-			return checkSysbox()
 		}
 	}
-	if err := checkSysbox(); err != nil {
-		return offerInstall(err.Error(), "scripts/install-linux.sh", repoDir)
-	}
-
 	return nil
 }
 
@@ -153,36 +116,40 @@ func checkBinary(name, installScript, repoDir string) error {
 	return nil
 }
 
-// checkSysbox checks registration and the services supplied by the Sysbox
-// package. Registration alone survives a reboot even when its daemons do not.
-// Uses DOCKER_CONTEXT from env (set to colima-membrane on macOS).
-func checkSysbox() error {
-	out, err := exec.Command("docker", "info", "--format",
-		"{{range $k, $v := .Runtimes}}{{$k}}\n{{end}}").Output()
+// Embed the installer pin so an updated checkout cannot change which
+// runtime an existing CLI accepts.
+//
+//go:embed runsc.json
+var runscManifest []byte
+
+func pinnedRunsc() (string, []string, error) {
+	var pin struct {
+		Version     string
+		Paths       map[string]string
+		RuntimeArgs []string
+	}
+	if err := json.Unmarshal(runscManifest, &pin); err != nil {
+		return "", nil, err
+	}
+	path := strings.ReplaceAll(pin.Paths[runtime.GOOS], "{version}", pin.Version)
+	if path == "" || pin.Version == "" || len(pin.RuntimeArgs) == 0 {
+		return "", nil, fmt.Errorf("missing gVisor pin for %s", runtime.GOOS)
+	}
+	return path, pin.RuntimeArgs, nil
+}
+
+func checkRunsc() error {
+	path, args, err := pinnedRunsc()
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command("docker", "info", "--format", `{{with index .Runtimes "membrane-runsc"}}{{.Path}} {{json .Args}}{{end}}`).Output()
 	if err != nil {
 		return fmt.Errorf("docker info failed: %w", err)
 	}
-	if !strings.Contains("\n"+string(out), "\nsysbox-runc\n") {
-		return fmt.Errorf("sysbox-runc not registered with Docker")
-	}
-	args := []string{"systemctl", "is-active", "sysbox.service", "sysbox-mgr.service", "sysbox-fs.service"}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("colima", append([]string{"ssh", "--profile", "membrane", "--"}, args...)...)
-	} else {
-		cmd = exec.Command(args[0], args[1:]...)
-	}
-	// is-active with several units succeeds if *any* is active. Check each line.
-	status, err := cmd.CombinedOutput()
-	states := strings.Fields(string(status))
-	if err != nil || len(states) != 3 || states[0] != "active" || states[1] != "active" || states[2] != "active" {
-		detail := strings.TrimSpace(string(status))
-		if len(states) == 3 {
-			detail = fmt.Sprintf("sysbox.service=%s, sysbox-mgr.service=%s, sysbox-fs.service=%s", states[0], states[1], states[2])
-		} else if err != nil {
-			detail = fmt.Sprintf("%s (%v)", detail, err)
-		}
-		return fmt.Errorf("sysbox-runc is registered, but its backing Sysbox services are unavailable: %s; rerun the platform installer", detail)
+	flags, _ := json.Marshal(args)
+	if strings.TrimSpace(string(out)) != path+" "+string(flags) {
+		return fmt.Errorf("membrane-runsc is missing or misconfigured in Docker")
 	}
 	return nil
 }

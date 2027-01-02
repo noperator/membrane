@@ -40,7 +40,7 @@ func (p *publication) UnmarshalText(data []byte) error {
 	return nil
 }
 
-// Bind on the CLI host, including when Docker runs inside Colima. Acquire
+// Bind on the CLI host, including on Docker Desktop. Acquire
 // every listener before accepting connections or starting the workload.
 func publishPorts(ctx context.Context, s sessionNames, mappings []publication) (func(), error) {
 	ctx, cancel := context.WithCancel(ctx)
@@ -72,24 +72,11 @@ func publishPorts(ctx context.Context, s sessionNames, mappings []publication) (
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			var target string
+			target := net.JoinHostPort(linkAgent, strconv.Itoa(int(mappings[i].port)))
 			for {
 				client, err := listener.AcceptTCP()
 				if err != nil {
 					return
-				}
-				// Docker assigns the IP at start. Once assigned it stays fixed
-				// for this session. Never resolve a name supplied by a client.
-				if target == "" {
-					out, err := exec.CommandContext(ctx, "docker", "inspect", "-f",
-						fmt.Sprintf("{{(index .NetworkSettings.Networks %q).IPAddress}}", s.internalNetwork),
-						s.agentContainer).Output()
-					ip, parseErr := netip.ParseAddr(strings.TrimSpace(string(out)))
-					if err != nil || parseErr != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
-						client.Close()
-						continue
-					}
-					target = netip.AddrPortFrom(ip, mappings[i].port).String()
 				}
 				select {
 				case slots <- struct{}{}:

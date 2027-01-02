@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"golang.org/x/term"
 )
 
 type spinner struct {
@@ -65,6 +67,9 @@ func newSpinner() *spinner {
 }
 
 func (s *spinner) Start(label string) {
+	if !term.IsTerminal(int(os.Stderr.Fd())) {
+		return
+	}
 	s.stop = make(chan struct{})
 	s.done = make(chan struct{})
 
@@ -93,5 +98,6 @@ func (s *spinner) Stop() {
 	}
 	close(s.stop)
 	<-s.done
+	s.stop = nil
 	fmt.Fprint(os.Stderr, "\r\033[2K\033[?25h")
 }

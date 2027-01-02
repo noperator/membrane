@@ -1,9 +1,9 @@
 package membrane
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -15,30 +15,30 @@ func hostFixtureCommand(t *testing.T, dir, name, script string) {
 	}
 }
 
-func TestCheckSysboxServices(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("native host command fixture")
+// A valid runtime name alone cannot rule out host networking or disabled filters.
+func TestCheckRunsc(t *testing.T) {
+	dir := t.TempDir()
+	hostFixtureCommand(t, dir, "docker", `printf '%s' "$TEST_RUNTIME"`)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	path, args, err := pinnedRunsc()
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, test := range []struct{ name, runtimes, states, want string }{
-		{"healthy", "runc\nsysbox-runc\n", "active\nactive\nactive\n", ""},
-		{"unregistered", "runc\n", "", "not registered"},
-		{"similarly named runtime", "other-sysbox-runc\n", "", "not registered"},
-		{"dead component", "sysbox-runc\n", "active\nfailed\nactive\n", "backing Sysbox services are unavailable"},
-		{"missing units", "sysbox-runc\n", "unknown\nunknown\nunknown\n", "backing Sysbox services are unavailable"},
+	for _, test := range []struct {
+		path string
+		args []string
+		ok   bool
+	}{
+		{path, args, true}, {"", nil, false}, {"/usr/bin/runc", args, false},
+		{path, append(args, "--network=host"), false},
+		{path, append(args, "--disable-seccomp"), false},
+		{path, []string{strings.Join(args, " ")}, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			hostFixtureCommand(t, dir, "docker", `printf '%s' "$TEST_RUNTIMES"`)
-			// systemctl is-active succeeds if any of the requested units is active.
-			hostFixtureCommand(t, dir, "systemctl", `printf '%s' "$TEST_STATES"`)
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("TEST_RUNTIMES", test.runtimes)
-			t.Setenv("TEST_STATES", test.states)
-			err := checkSysbox()
-			if test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
-				t.Fatalf("want %q, got %v", test.want, err)
-			}
-		})
+		data, _ := json.Marshal(test.args)
+		t.Setenv("TEST_RUNTIME", test.path+" "+string(data))
+		if err := checkRunsc(); (err == nil) != test.ok {
+			t.Errorf("registration %s %s: %v", test.path, data, err)
+		}
 	}
 }
 
@@ -83,7 +83,7 @@ func TestWorkloadEmptyRequiresValidEvents(t *testing.T) {
 	reject()
 }
 
-// A previously installed Sysbox or regex grant alone cannot run the helper.
+// A previously installed regex grant alone cannot run the helper.
 // Restricted sudoers.d traversal must not cause repeated installation offers.
 func TestCgroupSetup(t *testing.T) {
 	dir := t.TempDir()

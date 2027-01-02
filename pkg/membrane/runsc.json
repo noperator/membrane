@@ -1,0 +1,12 @@
+{
+  "version": "20261228.0",
+  "paths": {
+    "linux": "/opt/membrane-runsc-{version}/runsc",
+    "darwin": "/var/lib/docker/volumes/membrane-runsc-{version}/_data/runsc"
+  },
+  "runtimeArgs": ["--platform=systrap", "--net-raw", "--allow-packet-socket-write", "--allow-suid"],
+  "sha256": {
+    "aarch64": "35cacb0a7a9192f249ae91e795ba14fba814c5644d4c839d2961ca0b2f1b2d12",
+    "x86_64": "6fbd01c5161cd1511b1eae7594180b8f98c89ec5c48adc2ba05e9f042a6d1e0c"
+  }
+}

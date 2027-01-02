@@ -23,6 +23,15 @@ func sessionCgroupPath(s sessionNames) string {
 
 const cgroupHelper = "/usr/libexec/membrane-cgroup"
 
+// Desktop has no host shell. A one-shot native helper manages only the
+// generated session cgroup. It has no network, host PIDs or user mounts.
+func desktopCgroup(args ...string) []string {
+	return append([]string{"run", "--rm", "--runtime=runc", "--network=none", "--cgroupns=host",
+		"--read-only", "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=SYS_ADMIN",
+		"--mount", "type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup",
+		"--entrypoint", args[0], handlerImageName}, args[1:]...)
+}
+
 func runCgroupCommand(ctx context.Context, s sessionNames, op string) error {
 	driver := "cgroupfs"
 	if strings.HasSuffix(s.cgroupParent, ".slice") {
@@ -35,7 +44,7 @@ func runCgroupCommand(ctx context.Context, s sessionNames, op string) error {
 		cmd = cgroupExec(ctx, "/usr/bin/sudo", "-kn", "--", cgroupHelper, driver, op, s.id)
 		hint = " (check sudoers authorization with bash ~/.membrane/src/scripts/install-linux.sh)"
 	} else {
-		// Direct root and the dedicated Colima VM need no installed helper.
+		// Direct root and the Desktop VM need no installed helper.
 		var args []string
 		switch {
 		case op == "kill":
@@ -44,11 +53,14 @@ func runCgroupCommand(ctx context.Context, s sessionNames, op string) error {
 			args = []string{"/usr/bin/systemctl", op, s.cgroupParent}
 		case op == "start":
 			args = []string{"/usr/bin/mkdir", sessionCgroupPath(s)}
+		case runtime.GOOS == "darwin":
+			// A Desktop restart can remove cgroups before reset runs.
+			args = []string{"sh", "-ec", `test ! -d "$1" || rmdir "$1"`, "stop", sessionCgroupPath(s)}
 		default:
 			args = []string{"/usr/bin/rmdir", sessionCgroupPath(s)}
 		}
 		if runtime.GOOS == "darwin" {
-			args = append([]string{"colima", "ssh", "--profile", "membrane", "--", "sudo", "-n", "--"}, args...)
+			args = append([]string{"docker"}, desktopCgroup(args...)...)
 		}
 		cmd = cgroupExec(ctx, args[0], args[1:]...)
 		if op == "kill" {
@@ -100,15 +112,14 @@ func stopWorkload(s sessionNames) error {
 	defer cancel()
 	path := sessionCgroupPath(s)
 	if runtime.GOOS == "darwin" {
-		// Send the script over stdin to preserve quoting across Colima SSH.
+		// Drain even if the handler has already died.
 		const script = `
 test -d "$1"
 echo 1 > "$1/cgroup.kill"
 while grep -q '^populated 1$' "$1/cgroup.events"; do sleep 0.05; done
 grep -q '^populated 0$' "$1/cgroup.events"
 `
-		cmd := exec.CommandContext(ctx, "colima", "ssh", "--profile", "membrane", "--", "sudo", "-n", "--", "sh", "-seu", "--", path)
-		cmd.Stdin = strings.NewReader(script)
+		cmd := exec.CommandContext(ctx, "docker", desktopCgroup("sh", "-euc", script, "drain", path)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("kill and drain workload subtree: %s: %w", out, err)
 		}

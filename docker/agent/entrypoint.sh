@@ -5,8 +5,14 @@ set -e
 WORKLOAD_PATH=$PATH
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-# Set default route through handler gateway
-ip route replace default via "$MEMBRANE_GATEWAY" 2>/dev/null || true
+# Only the trusted handler can release startup after host runtime checks.
+for _ in {1..300}; do
+    [[ -f /membrane-session/runtime-ready ]] && break
+    sleep .1
+done
+[[ -f /membrane-session/runtime-ready ]] || { echo "Runtime verification timed out" >&2; exit 1; }
+
+ip route replace default via "$MEMBRANE_GATEWAY"
 
 # Point DNS at handler gateway (dns-proxy runs there)
 echo "nameserver $MEMBRANE_GATEWAY" >/etc/resolv.conf
@@ -19,11 +25,11 @@ sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
 sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 
 # Install handler CA cert (must be present — handler signals ready only after writing it)
-[ -f /membrane-ca/ca.crt ] || {
+[ -f /membrane-session/ca.crt ] || {
     echo "ERROR: CA cert not found"
     exit 1
 }
-cp /membrane-ca/ca.crt /usr/local/share/ca-certificates/membrane-ca.crt
+cp /membrane-session/ca.crt /usr/local/share/ca-certificates/membrane-ca.crt
 update-ca-certificates >/dev/null 2>&1
 
 # A Linux caller may need different IDs for bind mounts. Even changing only
@@ -56,22 +62,36 @@ if [[ $MEMBRANE_AGENT_ID && $MEMBRANE_AGENT_ID != 1000:1000 ]]; then
 fi
 unset MEMBRANE_AGENT_ID
 
-# Start Docker daemon if running in Sysbox
-if [ "$MEMBRANE_DIND" = "1" ] && command -v dockerd >/dev/null 2>&1; then
-    dockerd --add-runtime=crun=/usr/bin/crun --default-runtime=crun \
-        >/var/log/dockerd.log 2>&1 &
-    for _ in $(seq 1 300); do
-        [ -S /var/run/docker.sock ] && break
-        sleep 0.1
-    done
-    [ -S /var/run/docker.sock ] || echo "Warning: Docker daemon failed to start" >&2
-fi
+# gVisor supports this limited SNAT inside the sandbox. The external
+# handler remains responsible for every policy decision.
+read -r _ _ _ address _ < <(ip -o -4 addr show dev eth0)
+echo 1 >/proc/sys/net/ipv4/ip_forward
+for proto in tcp udp; do
+    iptables-legacy -t nat -A POSTROUTING -o eth0 -p "$proto" -j SNAT --to-source "${address%/*}"
+done
+dockerd --iptables=false --ip6tables=false --mtu=1200 --feature containerd-snapshotter=false \
+    --default-runtime=runc >/var/log/dockerd.log 2>&1 &
+daemon=$!
+for _ in {1..300}; do
+    docker info >/dev/null 2>&1 && break
+    kill -0 "$daemon" 2>/dev/null || break
+    sleep .1
+done
+docker info >/dev/null 2>&1 || { cat /var/log/dockerd.log >&2; exit 1; }
 
 if [ -n "$MEMBRANE_TITLE" ]; then
     { echo -ne "\e]2;${MEMBRANE_TITLE}\007" >/dev/tty; } 2>/dev/null || true
 fi
 
 export PATH=$WORKLOAD_PATH
-# shellcheck disable=SC2016
-exec /usr/sbin/capsh --drop=cap_net_admin,cap_net_raw,cap_setpcap,cap_setfcap \
-    -- -c 'exec /usr/sbin/gosu agent "${@:-bash}"' -- "$@"
+drop=cap_net_admin,cap_net_raw,cap_setpcap,cap_setfcap
+if [[ ${MEMBRANE_MACOS_DOCKER_DESKTOP:-} == 1 ]]; then
+    # Desktop reports the Gofer's IDs on shared files. Keep the workload
+    # non-root and carry just these guest capabilities across ordinary exec.
+    caps=cap_dac_override,cap_fowner
+    # capsh --user changes credentials but inherits root's HOME.
+    export HOME=/home/agent
+    exec /usr/sbin/capsh --inh="$caps" --drop="$drop" --keep=1 --user=agent --addamb="$caps" \
+        -- -c 'exec "${@:-bash}"' -- "$@"
+fi
+exec /usr/sbin/capsh --drop="$drop" -- -c 'exec /usr/sbin/gosu agent "${@:-bash}"' -- "$@"

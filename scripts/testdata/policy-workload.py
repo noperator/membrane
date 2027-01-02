@@ -16,11 +16,11 @@ def check(ok, label):
     print("PASS " + label, flush=True)
 
 
-def denied(label, operation, *, readonly_mount=False):
+def denied(label, operation, *, readonly_mount=False, extra_errno=()):
     try:
         operation()
     except OSError as error:
-        expected = (errno.EACCES, errno.EROFS) if readonly_mount else (errno.EACCES,)
+        expected = (errno.EACCES, errno.EROFS) if readonly_mount else (errno.EACCES, *extra_errno)
         check(error.errno in expected, f"{label}: {'/'.join(errno.errorcode[e] for e in expected)} (got {error})")
     else:
         raise RuntimeError(label + ": unexpectedly allowed")
@@ -67,8 +67,15 @@ def gate(name="continue"):
         time.sleep(0.02)
 
 
+def access_acl(perm):
+    # Include a named user so Linux stores an ACL instead of reducing it to mode bits.
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, uid)
+                                          for tag, perm, uid in ((1, 6, 0xffffffff), (2, perm, 12345),
+                                                                 (4, 4, 0xffffffff), (16, 4, 0xffffffff), (32, 4, 0xffffffff)))
+
+
 def prepare():
-    """Seed optional Linux metadata before policy enrollment, including on Colima."""
+    """Seed optional Linux metadata before policy enrollment, including on Docker Desktop."""
     try:
         os.setxattr("protected", "user.membrane", b"initial")
         Path("xattr-supported").touch()
@@ -77,10 +84,7 @@ def prepare():
         if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
             raise
         print("SKIP xattrs unsupported on workspace filesystem: " + str(error), flush=True)
-    # Include a named user so Linux stores an ACL instead of reducing it to mode bits.
-    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, uid)
-                                          for tag, perm, uid in ((1, 6, 0xffffffff), (2, 4, 12345),
-                                                                 (4, 4, 0xffffffff), (16, 4, 0xffffffff), (32, 4, 0xffffffff)))
+    acl = access_acl(4)
     try:
         os.setxattr("ordinary", "system.posix_acl_access", acl)
         os.setxattr("protected", "system.posix_acl_access", acl)
@@ -98,17 +102,43 @@ def semantics(sealed):
     check("protected" in os.listdir("."), "protected filename remains visible")
     for name in ("protected", "symlink", "hardlink", "secrets/api-key.txt"):
         access(name, sealed)
-    denied("chmod", lambda: os.chmod(protected, 0o600))
+    # Shared runsc binds can report success for a rejected mode or owner
+    # change. Only these calls use host state as the authoritative assertion.
     st = protected.stat()
-    denied("chown", lambda: os.chown(protected, st.st_uid, st.st_gid))
+    for label, change in (
+        ("chmod", lambda: protected.chmod(0o600 if st.st_mode & 0o077 else 0o644)),
+        ("chown", lambda: os.chown(protected, st.st_uid + 1, -1)),
+        ("chgrp", lambda: os.chown(protected, -1, st.st_gid + 1)),
+    ):
+        try:
+            change()
+        except OSError as error:
+            check(error.errno == errno.EACCES, f"{label}: expected EACCES, got {error}")
+        current = protected.stat()
+        check((current.st_mode, current.st_uid, current.st_gid) == (st.st_mode, st.st_uid, st.st_gid),
+              label + ": guest metadata unchanged")
+    denied("timestamps", lambda: os.utime(protected, (1700000000, 1700000010)))
     if Path("xattr-supported").exists():
-        denied("setxattr", lambda: os.setxattr(protected, "user.membrane", b"bad"))
-        denied("removexattr", lambda: os.removexattr(protected, "user.membrane"))
+        # Sealed files may have only an O_PATH control descriptor.
+        errors = (errno.EBADF,) if sealed else ()
+        denied("setxattr", lambda: os.setxattr(protected, "user.membrane", b"bad"), extra_errno=errors)
+        denied("removexattr", lambda: os.removexattr(protected, "user.membrane"), extra_errno=errors)
     if Path("acl-supported").exists():
-        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, 0xffffffff)
-                                               for tag, perm in ((1, 7), (4, 5), (32, 5)))
-        denied("set ACL", lambda: os.setxattr(protected, "system.posix_acl_access", acl))
-        denied("remove ACL", lambda: os.removexattr(protected, "system.posix_acl_access"))
+        acl = access_acl(0)
+        # Only allow ENOTSUP when the same operation on an ordinary file
+        # is unsupported too. Keep the protected ACL bytes under host checks.
+        for label, change in (
+            ("set ACL", lambda path: os.setxattr(path, "system.posix_acl_access", acl)),
+            ("remove ACL", lambda path: os.removexattr(path, "system.posix_acl_access")),
+        ):
+            unsupported = ()
+            try:
+                change("ordinary")
+            except OSError as error:
+                if error.errno != errno.ENOTSUP:
+                    raise
+                unsupported = (errno.ENOTSUP,)
+            denied(label, lambda: change(protected), extra_errno=unsupported)
     denied("unlink", protected.unlink)
     denied("rename away", lambda: protected.rename("moved"))
     denied("replace by rename", lambda: os.replace("replacement", protected))
@@ -117,7 +147,16 @@ def semantics(sealed):
     denied("create child", lambda: (tree / "new").touch())
     denied("mkdir child", lambda: (tree / "new-dir").mkdir())
     denied("symlink child", lambda: os.symlink("/etc/hostname", tree / "new-link"))
-    denied("mknod child", lambda: os.mkfifo(tree / "new-fifo"))
+    denied("mknod regular child", lambda: os.mknod(tree / "new-node", 0o100600))
+    # runsc can synthesize a FIFO in guest memory. Leave it in place so
+    # the live host directory comparison catches any actual creation.
+    fifo = tree / "new-fifo"
+    try:
+        os.mkfifo(fifo)
+    except OSError as error:
+        check(error.errno == errno.EACCES, f"mkfifo: expected EACCES, got {error}")
+    else:
+        check(fifo.is_fifo(), "guest FIFO visible for host comparison")
     denied("hardlink into directory", lambda: os.link("ordinary", tree / "new-hardlink"))
     denied("unlink child", lambda: (tree / "api-key.txt").unlink())
     denied("rmdir child", lambda: (tree / "sub").rmdir())
@@ -125,9 +164,9 @@ def semantics(sealed):
     denied("move child out", lambda: (tree / "api-key.txt").rename("outside"))
     denied("move object in", lambda: os.rename("ordinary", tree / "ordinary"))
     if sealed:
-        denied("sealed executable", lambda: subprocess.run(["./protected-exec", "policy-exec", "45900"], check=True))
+        denied("sealed executable", lambda: subprocess.run(["./protected-exec"], check=True))
     else:
-        subprocess.run(["./protected-exec", "policy-exec", "45900"], check=True)
+        subprocess.run(["./protected-exec"], check=True)
         check(True, "readonly ELF executable")
         # The same readable FD can upgrade a private copy but never a shared page.
         libc = ctypes.CDLL(None, use_errno=True)

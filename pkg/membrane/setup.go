@@ -3,6 +3,7 @@ package membrane
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -29,7 +31,7 @@ const (
 func Reset(components string) error {
 
 	if runtime.GOOS == "darwin" {
-		os.Setenv("DOCKER_CONTEXT", "colima-membrane")
+		os.Setenv("DOCKER_CONTEXT", "desktop-linux")
 	}
 
 	for _, r := range components {
@@ -45,7 +47,7 @@ func Reset(components string) error {
 
 	fmt.Fprintf(os.Stderr, "This will remove:\n")
 	if doC {
-		fmt.Fprintf(os.Stderr, "  c - all running and stopped membrane containers\n")
+		fmt.Fprintf(os.Stderr, "  c - your running and stopped Membrane sessions, including networks and session volumes\n")
 	}
 	if doI {
 		fmt.Fprintf(os.Stderr, "  i - the membrane Docker images\n")
@@ -64,15 +66,38 @@ func Reset(components string) error {
 	}
 
 	if doC {
-		for _, img := range []string{agentImageName, handlerImageName} {
-			// Include stopped containers left behind by an interrupted CLI.
-			out, err := exec.Command("docker", "ps", "-a", "-q", "--filter", "ancestor="+img).Output()
+		// Remove workloads first, before releasing handler enforcement. The
+		// session volume survives an interrupted run and identifies its cgroup.
+		for _, role := range []string{"agent", "handler", "link", "external", "session"} {
+			list, remove := []string{"ps", "-a", "-q"}, []string{"rm", "-f"}
+			switch role {
+			case "external":
+				list, remove = []string{"network", "ls", "-q"}, []string{"network", "rm"}
+			case "session":
+				list, remove = []string{"volume", "ls", "-q"}, []string{"volume", "rm"}
+			}
+			out, err := exec.Command("docker", append(list, "--filter", "label="+sessionLabel(role))...).Output()
 			if err != nil {
-				return fmt.Errorf("list containers: %w", err)
+				return fmt.Errorf("list session %s: %w", role, err)
 			}
 			for _, id := range strings.Fields(string(out)) {
-				if err := exec.Command("docker", "rm", "-f", id).Run(); err != nil {
-					return fmt.Errorf("remove container %s: %w", id, err)
+				if role == "session" {
+					if ok, _ := regexp.MatchString("^membrane-session-[0-9a-f]{16}$", id); !ok {
+						return fmt.Errorf("unexpected session volume %q", id)
+					}
+					s := sessionNames{id: strings.TrimPrefix(id, "membrane-session-")}
+					ctx := context.Background()
+					if err := selectSessionCgroup(ctx, &s); err != nil {
+						return err
+					}
+					if _, err := os.Stat(sessionCgroupPath(s)); runtime.GOOS == "darwin" || !os.IsNotExist(err) {
+						if err := runCgroupCommand(ctx, s, "stop"); err != nil {
+							return err
+						}
+					}
+				}
+				if err := exec.Command("docker", append(remove, id)...).Run(); err != nil {
+					return fmt.Errorf("remove session %s %s: %w", role, id, err)
 				}
 			}
 		}

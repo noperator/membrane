@@ -9,7 +9,7 @@
 
 ## Description
 
-Membrane is a lightweight, agent-agnostic, cross-platform sandbox that gives you real-time visibility into everything that your agent does.
+Membrane is a lightweight, agent-agnostic, cross-platform sandbox for AI agents.
 
 The most important property of a secure sandbox is that you can clearly understand what it's doing. As it gets bigger and more complex, it introduces more potential failure points. Membrane is deliberately minimal. It covers the core features you'd expect from an agent sandbox (namely, network and filesystem isolation) and omits everything else. At the time of this writing, **Membrane has about 1% as many lines of code as [OpenShell](https://github.com/NVIDIA/OpenShell)**. Simplicity is a feature.
 
@@ -24,19 +24,18 @@ $ tokei -o json OpenShell/ | jq .Total.code
 ### Features
 
 - **Network egress filtering**: Allowed hosts, ports, HTTP methods, and HTTP paths are enforced via firewall/proxy.<br><sub>&emsp;*Most tools don't filter the network at all, or require manual iptables rules that are easy to misconfigure.*</sub>
-- **Filesystem isolation**: Sensitive files can be masked and made invisible to the agent, or mounted read-only.<br><sub>&emsp;*Most tools offer no granular filesystem controls on top of bind mounts.*</sub>
-- **Observability**: eBPF traces all agent filesystem, network, and process activity at the kernel level.<br><sub>&emsp;*Most tools offer no runtime visibility into what the agent is actually doing.*</sub>
-- **Nested containers**: Docker-in-Docker via unprivileged Sysbox containers.<br><sub>&emsp;*Most tools require `--privileged` (unsafe) or a separate hypervisor.*</sub>
+- **Filesystem isolation**: Sensitive files can be sealed or made read-only.<br><sub>&emsp;*Most tools offer no granular filesystem controls on top of bind mounts.*</sub>
+- **Nested containers**: Docker-in-Docker via [gVisor](https://gvisor.dev/).<br><sub>&emsp;*Most tools require `--privileged` (unsafe) or a separate hypervisor.*</sub>
 - **Agent-agnostic**: Wraps any process or command, not coupled to a specific agent.<br><sub>&emsp;*Most tools are tightly coupled to a specific agent (Claude Code, Codex, etc.).*</sub>
 - **Cross-platform**: Linux and macOS via Docker; strong enforcement on both platforms.<br><sub>&emsp;*Most tools rely on OS-specific primitives: Landlock and bubblewrap (Linux), Seatbelt and Apple Containers (macOS).*</sub>
-- **Lightweight**: Container-based, near-zero startup overhead on top of Docker.<br><sub>&emsp;*Most tools that offer kernel-level isolation do so at the expense of requiring a full hypervisor.*</sub>
+- **Lightweight**: Container-based.<br><sub>&emsp;*Most tools that offer kernel-level isolation do so at the expense of requiring a full hypervisor.*</sub>
 - **Unix-native**: Use with shell pipelines, GNU parallel, or script it however you want.<br><sub>&emsp;*Most tools target IDE-attached environments that are awkward to drive programmatically.*</sub>
 
 ## Getting started
 
 ### Prerequisites
 
-Membrane has been tested on macOS and Ubuntu Linux. The Linux Docker host must use cgroup v2 and have BPF LSM active. On **macOS**, [Homebrew](https://brew.sh) must be installed; Membrane runs in a dedicated [Colima](https://github.com/abiosoft/colima) VM that provides the Linux kernel. On **Linux**, [Docker Engine](https://docs.docker.com/engine/install/ubuntu/) must be installed; the first-run setup configures BPF LSM when supported and installs Sysbox on top of the existing Docker installation.
+Membrane has been tested on macOS and Ubuntu Linux. The Linux Docker host must use cgroup v2 and have BPF LSM active. On **macOS**, [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/) must be running. On **Linux**, [Docker Engine](https://docs.docker.com/engine/install/ubuntu/) must be installed.
 
 ### Install
 
@@ -46,11 +45,11 @@ go install github.com/noperator/membrane/cmd/membrane@latest
 
 <details><summary>Initial setup</summary>
 
-On first run, Membrane checks that its host prerequisites are present and healthy (or otherwise offers to configure them). It then clones the repo to `~/.membrane/src/`, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs use the local installation and build only missing images. Run `membrane --update` to check for source updates on main and rebuild updated images while preserving existing configuration.
+On first run, Membrane clones the repo to `~/.membrane/src/`, checks host prerequisites, initializes `~/.membrane/config.yaml` and `~/.membrane/agent-root/`, and builds the `membrane-agent` and `membrane-handler` Docker images. Subsequent runs use the local installation and build only missing images. Run `membrane --update` to check for source updates on main and rebuild updated images while preserving existing configuration.
 
-On **macOS**, Membrane runs inside a dedicated [Colima](https://github.com/abiosoft/colima) VM with [Sysbox](https://github.com/nestybox/sysbox) installed. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh), which installs the host tools, creates/configures the dedicated VM, activates BPF LSM in its Linux kernel, installs Sysbox, and makes its backing services persistent across VM restarts. The dedicated Colima profile keeps Membrane's containers and images isolated from your existing Docker setup.
+On **macOS**, Membrane uses Docker Desktop. If needed, Membrane offers to run [`scripts/install-macos.sh`](scripts/install-macos.sh) to install and register gVisor. Restart Docker Desktop when prompted.
 
-On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs, registers, enables, and verifies Sysbox. On affected hosts, setup authorizes Sysbox FUSE mounts through the local `fusermount3` AppArmor override. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
+On **Linux**, Membrane uses the system Docker daemon directly. If setup is incomplete, Membrane offers to run [`scripts/install-linux.sh`](scripts/install-linux.sh), which activates BPF LSM when supported and installs and registers gVisor. Enabling BPF LSM can require a GRUB update and reboot; Membrane asks before changing native Linux boot configuration.
 
 </details>
 
@@ -63,11 +62,9 @@ Usage: membrane [options] [-- command...]
 
 Options:
       --no-global-config         skip reading ~/.membrane/config.yaml (workspace and CLI flags still apply)
-      --no-trace                 disable eBPF tracing
-      --update                   check for updates before starting
       --reset[=cid]              remove membrane state and exit (c=containers, i=image, d=directory)
       --session-id-file string   write session ID to this file on startup (for test harnesses)
-      --trace-log string         path for trace log file (default: ~/.membrane/sessions/<id>/logs/membrane-agent-<id>.jsonl.gz)
+      --update                   check for updates before starting
 
 Config:
   -a, --allow stringArray      allow rule: hostname, IP, CIDR, or URL (repeatable)
@@ -75,8 +72,8 @@ Config:
       --dns-resolver string    DNS resolver (overrides config file)
       --name-prefix string     container name prefix
   -p, --publish stringArray    publish TCP [host_address:]host_port:agent_port (repeatable, default 127.0.0.1)
-  -s, --sealed stringArray     sealed pattern (repeatable)
   -r, --readonly stringArray   readonly pattern (repeatable)
+  -s, --sealed stringArray     sealed pattern (repeatable)
 ```
 
 Optionally pass a specific command to be executed, using `--` to separate Membrane options from the command to run inside the container.
@@ -128,100 +125,12 @@ If you've made local edits and an update is available, Membrane will back up `~/
 
 #### Reset
 
-`membrane --reset` will remove running and stopped Membrane containers, its Docker images, and **all** of `~/.membrane/` (including configuration, trust decisions, logs, and session artifacts). You can also reset individual components:
+`membrane --reset` will remove your Membrane sessions (including networks and volumes), the Membrane Docker images, and **all** of `~/.membrane/` (including configuration, trust decisions, logs, and session artifacts). You can also reset individual components:
 
 ```bash
 membrane --reset=cid   # all, including retained records and the template
-membrane --reset=ci    # containers and images; preserve ~/.membrane files
+membrane --reset=ci    # sessions and images, preserving ~/.membrane files
 membrane --reset=d     # delete all ~/.membrane data, without stopping containers
-```
-
-### Trace execution
-
-By default, Membrane records an eBPF trace of process executions, file opens, and network connection attempts across the agent's complete workload cgroup, including nested containers. Each invocation creates a private `~/.membrane/sessions/<id>/` directory to hold this data.
-
-Membrane creates the workload cgroup and installs and scopes the eBPF probes before starting any workload code. If required probes or filesystem policy cannot be loaded or attached, setup fails before the workload starts.
-
-In this example, I instruct Codex to go download the homepage of my blog.
-
-```bash
-membrane --trace-log=blog.jsonl.gz -- \
-    codex exec --dangerously-bypass-approvals-and-sandbox \
-    'Download the homepage of my blog noperator.dev and save it to blog.html.'
-```
-
-Codex uses curl to download the page and saves it to `blog.html` in the workspace (for example, `/Users/noperator/git/project/blog.html`).
-
-The raw trace is intentionally comprehensive, so we can use a reproducible jq filter to show the commands Codex launches to carry out its actions, along with their workspace file activity and network connections:
-
-```bash
-𝄢 gzip -dc blog.jsonl.gz | jq --arg workspace "$(pwd -P)" -rs '
-  sort_by(.timestamp) as $e |
-
-  # Find the Codex process(es).
-  [$e[]
-    | select(.type == "process_exec" and .comm == "codex")
-    | .pid
-  ] | unique as $codex_pids |
-
-  # Find real shell commands launched directly by Codex, excluding its
-  # shell-snapshot/setup machinery. Record when each command actually starts.
-  (reduce (
-    $e[]
-    | select(
-        .type == "process_exec"
-        and .comm == "bash"
-        and (.argv | startswith("/bin/bash -c "))
-        and ((.argv | contains("CODEX_")) | not)
-        and ((.argv | contains("/.codex/shell_snapshots/")) | not)
-      )
-    | select(.ppid as $p | $codex_pids | index($p))
-  ) as $x (
-    {};
-    .[$x.pid | tostring] = $x.timestamp
-  )) as $starts |
-
-  # Show activity attributable to those commands after they start.
-  $e[]
-  | select(
-      ($starts[.pid | tostring] // null) as $start
-      | $start != null and .timestamp >= $start
-    )
-  | select(
-      .type == "process_exec"
-      or .type == "socket_connect"
-      or (
-        .type == "file_open"
-        and (.path | startswith($workspace + "/"))
-      )
-    )
-
-  | if .type == "process_exec" then
-      "exec  \(.comm): \(.argv)"
-    elif .type == "file_open" then
-      "file  \(.comm): flags=\(.flags) \(.path)"
-    elif .type == "socket_connect" then
-      "conn  \(.comm): \(if .family == 2 then \"AF_INET\" elif .family == 10 then \"AF_INET6\" else \"AF_\(.family)\" end) \(.daddr):\(.dport)"
-    else
-      empty
-    end
-'
-```
-
-We see that Codex launches curl, curl resolves and connects to the site, opens `blog.html` at its absolute workspace path for writing, and Codex verifies the result.
-
-```text
-exec  bash: /bin/bash -c curl --fail --location --silent --show-error https://noperator.dev/ --output blog.html
-exec  curl: curl --fail --location --silent --show-error https://noperator.dev/ --output blog.html
-conn  curl: AF_INET 172.18.0.2:53
-conn  curl: AF_INET6 2606:4700:3034::ac43:a3fd:443
-conn  curl: AF_INET6 2606:4700:3030::6815:5b07:443
-conn  curl: AF_INET 172.67.163.253:443
-conn  curl: AF_INET 104.21.91.7:443
-conn  curl: AF_INET 172.67.163.253:443
-file  curl: flags=131649 /Users/noperator/git/project/blog.html
-exec  bash: /bin/bash -c ls -lh blog.html
-exec  ls: ls -lh blog.html
 ```
 
 </details>
@@ -401,7 +310,6 @@ See [`config.yaml`](config.yaml) for the full default allow list.
 <details><summary>Completed</summary>
 
 - [x] require explicit trust/approval for workspace `.membrane.yaml`
-- [x] replace Tracee sidecar with built-in eBPF probes
 - [x] support wildcard hostnames
 - [x] support HTTP filters on IP dest
 - [x] detect HTTP(S) via bytes vs ports
@@ -411,7 +319,6 @@ See [`config.yaml`](config.yaml) for the full default allow list.
 - [x] whitelist IPs and CIDRs
 - [x] set custom DNS resolver
 - [x] private per-session agent home initialized from agent-root
-- [x] monitor agent with eBPF
 - [x] specify allow rules at runtime
 - [x] git-aware read-only mounts
 - [x] refresh firewall on DNS resolution (dns-proxy)
