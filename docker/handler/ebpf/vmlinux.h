@@ -35,7 +35,6 @@ struct task_struct {
     unsigned int flags;
     int pid;
     __u64 start_boottime;
-    unsigned in_execve:1;
     int tgid;
     struct mm_struct *mm;
 };
@@ -57,6 +56,7 @@ struct dentry {
     struct dentry *d_parent;
 };
 struct vm_area_struct {
+    unsigned long vm_flags;
     struct file *vm_file;
 };
 struct linux_binprm {

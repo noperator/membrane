@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -163,74 +162,40 @@ class BootSetupTests(unittest.TestCase):
         self.assertEqual(self.log.read_text(), "update\n")
 
 
-# Only setup helpers run against these commands: no package install, mount,
-# service operation, boot change, or VM restart reaches the real host.
-HOST_COMMAND = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys
-root = pathlib.Path(os.environ['SETUP_FIXTURE'])
-state_file = root / 'state.json'
-state = json.loads(state_file.read_text())
-command, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
-with (root / 'calls.jsonl').open('a') as log:
-    log.write(json.dumps([command, *args]) + '\n')
-def finish(code=0):
-    state_file.write_text(json.dumps(state))
-    sys.exit(code)
-if command == 'sudo':
-    if args[0] == 'test':
-        finish(0 if not (root / args[-1].lstrip('/')).exists() else 1)
-    if args[0] == 'cmp':
-        args[2] = str(root / args[2].lstrip('/'))
-    if args[0] == 'mkdir':
-        args[-1] = str(root / args[-1].lstrip('/'))
-    os.execvp(args[0], args)
-if command == 'tee':
-    dest = root / args[0].lstrip('/')
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(sys.stdin.read())
-    finish()
-if command == 'systemctl':
-    action, unit = args[0], args[-1]
-    units = state['units']
-    if action == 'cat':
-        finish(0 if unit in units else 1)
-    elif action == 'is-enabled':
-        print(units.get(unit, 'not-found'))
-        finish(0 if units.get(unit) in ('enabled', 'static', 'generated') else 1)
-    elif action == 'is-active':
-        finish(0 if unit in state.get('active', []) else 3)
-    elif action in ('enable', 'start'):
-        if action == 'enable':
-            units[unit] = 'enabled'
-        if action == 'start' or '--now' in args:
-            state.setdefault('active', []).append(unit)
-    elif action != 'daemon-reload':
-        finish(99)
-    finish()
-finish(99)
-'''
-
-
 class ServiceSetupTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        binary = self.root / "bin"
-        binary.mkdir()
-        for command in ("sudo", "tee", "systemctl"):
-            file = binary / command
-            file.write_text(HOST_COMMAND)
-            file.chmod(0o700)
-        self.env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"], SETUP_FIXTURE=str(self.root))
+        self.env = dict(os.environ)
 
-    def run_helper(self, helper, state):
-        (self.root / "state.json").write_text(json.dumps(state))
-        result = subprocess.run(["bash", "-c", 'source "$1"; "$2"', "bash", str(SCRIPTS / "install-linux.sh"), helper], env=self.env, capture_output=True, text=True)
-        return result, json.loads((self.root / "state.json").read_text())
-
-    def calls(self):
-        return [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+    @unittest.skipIf(os.getuid() == 0, "Desktop setup requires a non-root login user")
+    def test_desktop_runtime_conflict(self):
+        # A pre-existing registration may belong to another project. Reject
+        # it before pulling an image, touching a volume or rewriting settings.
+        config = self.root / ".docker/daemon.json"
+        config.parent.mkdir(mode=0o700)
+        original = json.dumps({"runtimes": {"membrane-runsc": {"path": "/other/runsc"}}})
+        config.write_text(original)
+        config.chmod(0o600)
+        for name, body in {
+            "uname": "echo Darwin",
+            "id": "echo admin",
+            "docker": """case "$1" in
+context) echo unix:///test.sock ;;
+info) echo '{"OperatingSystem":"Docker Desktop","CgroupDriver":"cgroupfs","CgroupVersion":2,"DefaultRuntime":"runc","Architecture":"aarch64","Runtimes":{}}' ;;
+*) exit 99 ;;
+esac""",
+            "curl": "exit 99",
+        }.items():
+            command = self.root / name
+            command.write_text("#!/bin/sh\n" + body + "\n")
+            command.chmod(0o700)
+        env = dict(self.env, HOME=str(self.root), PATH=str(self.root) + os.pathsep + self.env["PATH"])
+        result = subprocess.run(["bash", SCRIPTS / "install-macos.sh"], env=env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conflicting runtime", result.stderr)
+        self.assertEqual(config.read_text(), original)
 
     @unittest.skipUnless(shutil.which("visudo") and sys.platform == "linux", "requires Linux visudo")
     def test_cgroup_sudoers(self):
@@ -260,15 +225,13 @@ sudo() {
 }
 install_cgroup_sudoers
 '''
-        def install(fail="", colima="0"):
-            env = dict(self.env, SUDO_UID="1000", FAIL_KILL=fail, MEMBRANE_COLIMA=colima)
+        def install(fail=""):
+            env = dict(self.env, SUDO_UID="1000", FAIL_KILL=fail)
             return subprocess.run(["bash", "-c", commands, "bash", script, SCRIPTS], env=env, capture_output=True, text=True)
 
         uid = os.getuid() or 1000
         dest = self.root / f"membrane-{uid}"
         helper = self.root / "membrane-cgroup"
-        self.assertEqual(install(colima="1").returncode, 0)
-        self.assertFalse(helper.exists() or dest.exists())
         self.assertNotEqual(install("1").returncode, 0)
         self.assertFalse(helper.exists() or dest.exists())
         marker = f"# Managed by Membrane for UID {uid}\n"
@@ -314,316 +277,6 @@ install_cgroup_sudoers
         path = self.root / f"membraneu1234s{sid}"
         subprocess.run([helper, "cgroupfs", "kill", sid], env=env, check=True)
         self.assertEqual((path / "cgroup.kill").read_text(), "1\n")
-
-    def test_sysbox_apparmor(self):
-        # A package upgrade or repeated setup must preserve local policy, even
-        # when the parser rejects the new profile. Never load real kernel policy.
-        script = self.root / "install-linux.sh"
-        script.write_text((SCRIPTS / script.name).read_text()
-                          .replace("/etc/apparmor.d", str(self.root))
-                          .replace("/sys/module/apparmor/parameters/enabled", str(self.root / "enabled"))
-                          .replace("/sys/kernel/security/apparmor/profiles", str(self.root / "profiles")))
-        profile = self.root / "fusermount3"
-        override = self.root / "local/fusermount3"
-        override.parent.mkdir()
-        reloads = self.root / "reloads"
-        commands = r'''
-source "$1"
-sudo() {
-    case "$1" in
-        apparmor_parser)
-            [[ $3 == -K && $4 == "$SETUP_FIXTURE/fusermount3" ]] || exit 99
-            if [[ $2 == -p ]]; then
-                cat "$4"
-                if [[ -f $SETUP_FIXTURE/local/fusermount3 ]]; then cat "$SETUP_FIXTURE/local/fusermount3"; fi
-            else
-                echo "$2" >> "$SETUP_FIXTURE/reloads"
-                [[ -z $FAIL ]]
-            fi ;;
-        cat|cp|mktemp|ln|mv|rm|chmod|tee) command -p "$@" ;;
-        *) exit 99 ;;
-    esac
-}
-configure_sysbox_apparmor
-'''
-        def install(fail="", colima="0"):
-            result = subprocess.run(["bash", "-c", commands, "bash", script], capture_output=True, text=True,
-                                    env=dict(self.env, FAIL=fail, MEMBRANE_COLIMA=colima))
-            self.assertEqual(result.returncode == 0, not fail, result.stderr)
-
-        enabled = self.root / "enabled"
-        enabled.write_text("Y\n")
-        (self.root / "profiles").write_text("fusermount3 (enforce)\n")
-        install()  # No packaged profile.
-        parent = "  include if exists <local/fusermount3>\n"
-        profile.write_text(parent)
-        install(colima="1")
-        enabled.write_text("N\n")
-        install()
-        enabled.unlink()
-        install()
-        self.assertFalse(override.exists() or reloads.exists())
-        enabled.write_text("Y\n")
-        profile.write_text("# no local include\n")
-        install(fail="1")
-        profile.write_text("mount fstype=@{fuse_types} options=(nosuid,nodev,rw) -> /var/lib/sysboxfs/**/,\n"
-                           "umount /var/lib/sysboxfs/**/,\n")
-        install()
-        self.assertFalse(override.exists() or reloads.exists())
-        profile.write_text(parent)
-        install(fail="1")
-        self.assertFalse(override.exists())
-        admin = "# local rules\n/opt/example r,\n"
-        override.write_text(admin)
-        override.chmod(0o640)
-        install(fail="1")
-        self.assertEqual(override.read_text(), admin)
-        install()
-        install()
-        self.assertEqual(profile.read_text(), parent)
-        self.assertEqual(override.stat().st_mode & 0o777, 0o640)
-        self.assertEqual(override.read_text(), admin + "\n# Membrane: Sysbox FUSE mounts\n"
-                         "mount fstype=fuse options=(rw,nosuid,nodev) sysboxfs -> /var/lib/sysboxfs/*/,\n"
-                         "umount /var/lib/sysboxfs/*/,\n")
-        self.assertEqual(reloads.read_text().splitlines(), ["-r"] * 3)
-
-    def test_sysbox_enablement_and_repeated_setup(self):
-        units = ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service")
-        state = {"units": dict.fromkeys(units, "disabled")}
-        result, state = self.run_helper("enable_sysbox", state)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(all(state["units"][unit] == "enabled" for unit in units))
-        self.assertEqual({tuple(call) for call in self.calls() if call[:2] == ["systemctl", "enable"]},
-                         {("systemctl", "enable", "--now", unit) for unit in units})
-        (self.root / "calls.jsonl").unlink()
-        state["active"] = []
-        result, state = self.run_helper("enable_sysbox", state)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(set(state["active"]), set(units))
-        self.assertFalse(any(call[:2] == ["systemctl", "enable"] for call in self.calls()))
-
-    def test_missing_sysbox_unit_is_not_guessed(self):
-        result, _ = self.run_helper("enable_sysbox", {"units": {"sysbox.service": "enabled"}})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("sysbox-mgr.service is missing", result.stderr)
-        self.assertFalse(any(call[:2] == ["systemctl", "start"] for call in self.calls()))
-
-    def test_native_docker_dependencies_unchanged(self):
-        self.env.pop("MEMBRANE_COLIMA", None)
-        result, _ = self.run_helper("configure_colima_sysbox", {"units": {}})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.root / "calls.jsonl").exists())
-
-    def test_colima_docker_dependency_is_persistent_and_idempotent(self):
-        self.env["MEMBRANE_COLIMA"] = "1"
-        state = {"units": {"docker.service": "enabled"}}
-        result, state = self.run_helper("configure_colima_sysbox", state)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        dropin = self.root / "etc/systemd/system/docker.service.d/membrane-sysbox.conf"
-        before = dropin.stat().st_mtime_ns
-        result, _ = self.run_helper("configure_colima_sysbox", state)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(dropin.stat().st_mtime_ns, before)
-        self.assertEqual(sum(call[:2] == ["systemctl", "daemon-reload"] for call in self.calls()), 1)
-        self.assertFalse(any(call[:2] == ["systemctl", "restart"] for call in self.calls()))
-
-    def test_colima_docker_dependency_preserves_admin_config(self):
-        self.env["MEMBRANE_COLIMA"] = "1"
-        dropin = self.root / "etc/systemd/system/docker.service.d/membrane-sysbox.conf"
-        dropin.parent.mkdir(parents=True)
-        dropin.write_text("# administrator configuration\n")
-        result, _ = self.run_helper("configure_colima_sysbox", {"units": {"docker.service": "enabled"}})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("has different contents", result.stderr)
-        self.assertEqual(dropin.read_text(), "# administrator configuration\n")
-
-    def test_colima_docker_pulls_sysbox_into_real_systemd_transaction(self):
-        systemd = os.environ.get("TEST_SYSTEMD", "/lib/systemd/systemd")
-        package_units = Path(os.environ.get("TEST_SYSBOX_UNITS", "/usr/lib/systemd/system"))
-        names = ("sysbox.service", "sysbox-mgr.service", "sysbox-fs.service")
-        if os.geteuid() == 0 or not Path(systemd).exists() or not all((package_units / name).exists() for name in names):
-            self.skipTest("non-root systemd --test and installed Sysbox package units required")
-        units = self.root / "etc/systemd/system"
-        units.mkdir(parents=True)
-        for name in names:
-            shutil.copy2(package_units / name, units / name)
-        # Start Docker alone, with no multi-user.target boot links. Its runtime
-        # must still be pulled in using the actual package's BindsTo/After graph.
-        (units / "docker.service").write_text("[Unit]\nRequires=containerd.service\nAfter=containerd.service\n[Service]\nExecStart=/bin/true\n")
-        (units / "containerd.service").write_text("[Service]\nExecStart=/bin/true\n")
-        env = dict(os.environ, SYSTEMD_UNIT_PATH=str(units) + ":" + os.environ.get("SYSTEMD_UNIT_PATH", ""))
-
-        def start_jobs():
-            result = subprocess.run([systemd, "--test", "--system", "--unit=docker.service"], env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertNotIn("ordering cycle", result.stderr)
-            return set(re.findall(r"Action: (\S+) -> start", result.stdout))
-
-        before = start_jobs()
-        self.assertIn("docker.service", before)
-        self.assertTrue(set(names).isdisjoint(before))
-        self.env["MEMBRANE_COLIMA"] = "1"
-        result, _ = self.run_helper("configure_colima_sysbox", {"units": {"docker.service": "enabled"}})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(set(names).issubset(start_jobs()))
-
-
-
-COLIMA_COMMAND = r'''#!/usr/bin/env python3
-import json, os, pathlib, sys
-root = pathlib.Path(os.environ['SETUP_FIXTURE'])
-state_file = root / 'state.json'
-state = json.loads(state_file.read_text())
-command, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
-with (root / 'calls.jsonl').open('a') as log:
-    log.write(json.dumps([command, *args]) + '\n')
-def finish(code=0):
-    state_file.write_text(json.dumps(state))
-    sys.exit(code)
-units = ['sysbox.service', 'sysbox-mgr.service', 'sysbox-fs.service']
-if command == 'uname':
-    print('Darwin')
-    finish()
-if command == 'brew':
-    if args[0] == '--prefix':
-        print(root)
-    finish()
-if command == 'docker':
-    assert os.environ['DOCKER_CONTEXT'] == 'colima-membrane'
-    if args[0] == 'info':
-        print('{"sysbox-runc":{"path":"/usr/bin/sysbox-runc"}}')
-    elif args[0] == 'run':
-        finish(0 if state.get('active') == units else 1)
-    finish()
-assert command == 'colima' and args[1:3] == ['--profile', 'membrane'], args
-if args[0] == 'status':
-    finish()
-if args[0] == 'stop':
-    state['active'] = []
-    finish()
-if args[0] == 'start':
-    # Reproduce a VM boot that leaves enabled Sysbox units inactive. Docker
-    # must independently pull them in through its persisted dependency.
-    state['active'] = units[:] if state.get('docker_pulls_sysbox') else []
-    state['active_after_restart'] = state['active'][:]
-    state['bpf'] = not state.get('bad_boot', False)
-    finish()
-assert args[0] == 'ssh' and args[3] == '--', args
-args = args[4:]
-if args[0] == 'mktemp':
-    print('/tmp/membrane-setup.fixture')
-elif args[0] == 'tee':
-    sys.stdin.read()
-elif args[0] == 'rm':
-    pass
-elif args[0] in ('sh', 'env'):
-    if args[0] == 'sh':
-        wrapper = sys.stdin.read()
-        assert 'status=$?' in wrapper and '"$1/status"' in wrapper
-        assert 'MEMBRANE_COLIMA=1 ' in wrapper
-    else:
-        assert args[1:3] == ['MEMBRANE_COLIMA=1', 'bash'], args
-    state['setup_calls'] = state.get('setup_calls', 0) + 1
-    code = state.get('setup_status', 0) if state['setup_calls'] == 1 else 0
-    state['remote_setup_status'] = code
-    if code == 0:
-        state['docker_pulls_sysbox'] = True
-        state['enabled'] = units[:]
-        state['active'] = units[:]
-        state['bpf'] = True
-    # Real colima versions can normalize all failing remote exits to 1.
-    finish(0 if args[0] == 'sh' or code == 0 else 1)
-elif args[0] == 'cat':
-    assert args[-1].endswith('/status')
-    print(state['remote_setup_status'])
-elif args[0] == 'sudo':
-    assert args[1:] == ['cat', '/sys/kernel/security/lsm'], args
-    print('capability,yama,bpf' if state.get('bpf') else 'capability,yama')
-elif args[0] == 'systemctl':
-    if args[1] == 'is-enabled':
-        print('enabled' if args[-1] in state.get('enabled', []) else 'disabled')
-    else:
-        finish(0 if args[-1] in state.get('active', []) else 3)
-else:
-    finish(99)
-finish()
-'''
-
-
-@unittest.skipUnless(os.environ.get("TEST_YQ") or shutil.which("yq"), "install Homebrew yq or set TEST_YQ to run Colima config tests")
-class ColimaSetupTests(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        binary = self.root / "bin"
-        binary.mkdir()
-        (binary / "yq").symlink_to(os.environ.get("TEST_YQ") or shutil.which("yq"))
-        for command in ("uname", "brew", "colima", "docker"):
-            file = binary / command
-            file.write_text(COLIMA_COMMAND)
-            file.chmod(0o700)
-        self.config = self.root / ".colima/membrane/colima.yaml"
-        self.config.parent.mkdir(parents=True)
-        self.config.write_text('# Keep profile settings\ncpu: 6\ndocker:\n  features:\n    buildkit: false\n  runtimes:\n    other:\n      path: /usr/bin/other\n    sysbox-runc:\n      path: /usr/bin/sysbox-runc\n      runtimeArgs: ["--debug"]\n')
-        self.env = dict(os.environ, HOME=str(self.root), COLIMA_HOME="", XDG_CONFIG_HOME="", PATH=str(binary) + os.pathsep + os.environ["PATH"], SETUP_FIXTURE=str(self.root))
-
-    def run_setup(self, state):
-        (self.root / "state.json").write_text(json.dumps(state))
-        result = subprocess.run(["bash", str(SCRIPTS / "install-macos.sh")], env=self.env, capture_output=True, text=True)
-        return result, json.loads((self.root / "state.json").read_text())
-
-    def calls(self):
-        return [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-
-    def test_healthy_profile_needs_no_restart_or_config_rewrite(self):
-        before = self.config.stat().st_mtime_ns
-        result, state = self.run_setup({})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        result, _ = self.run_setup(state)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.config.stat().st_mtime_ns, before)
-        self.assertFalse(any(call[:2] == ["colima", "stop"] for call in self.calls()))
-
-    def test_boot_and_runtime_changes_share_one_restart(self):
-        self.config.write_text(self.config.read_text().replace("/usr/bin/sysbox-runc", "/old/sysbox-runc"))
-        result, state = self.run_setup({"setup_status": 75})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(state["setup_calls"], 2)
-        self.assertEqual(sum(call[:2] == ["colima", "stop"] for call in self.calls()), 1)
-        content = self.config.read_text()
-        for preserved in ("cpu: 6", "buildkit: false", "path: /usr/bin/other", "--debug", "# Keep profile settings"):
-            self.assertIn(preserved, content)
-        self.assertIn("path: /usr/bin/sysbox-runc", content)
-
-    def test_runtime_restart_retains_enabled_sysbox_services(self):
-        self.config.write_text("docker: {}\n")
-        result, state = self.run_setup({})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("Error: no matches found", result.stderr)
-        self.assertEqual(set(state["active_after_restart"]), {"sysbox.service", "sysbox-mgr.service", "sysbox-fs.service"})
-
-    def test_vm_restart_starts_sysbox_without_rerunning_setup(self):
-        result, state = self.run_setup({})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        setup_calls = state["setup_calls"]
-        for command in ("stop", "start"):
-            subprocess.run(["colima", command, "--profile", "membrane"], env=self.env, check=True, capture_output=True)
-        state = json.loads((self.root / "state.json").read_text())
-        self.assertEqual(state["setup_calls"], setup_calls)
-        self.assertEqual(set(state["active_after_restart"]), {"sysbox.service", "sysbox-mgr.service", "sysbox-fs.service"})
-
-    def test_failure_does_not_trigger_reboot(self):
-        result, _ = self.run_setup({"setup_status": 1})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("VM was not restarted", result.stderr)
-        self.assertFalse(any(call[:2] == ["colima", "stop"] for call in self.calls()))
-
-    def test_failed_activation_is_checked_before_continuing(self):
-        result, state = self.run_setup({"setup_status": 75, "bad_boot": True})
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("still inactive after restart", result.stderr)
-        self.assertEqual(state["setup_calls"], 1)
 
 
 if __name__ == "__main__":

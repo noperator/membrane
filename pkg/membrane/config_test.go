@@ -89,6 +89,8 @@ echo "$*" >> "$TEST_ROOT/calls"
 case "$1" in
   ps) test "$2 $3" = '-a -q' || exit 91
       printf '%s\n' running stopped ;;
+  network) if [ "$2" = ls ]; then echo stale-net; fi ;;
+  volume) test "$2" = ls ;;
   rm|rmi) exit 0 ;;
   *) exit 92 ;;
 esac`)
@@ -161,7 +163,8 @@ esac`)
 			}
 			calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			if component == "ci" || component == "" {
-				if strings.Count(string(calls), "rm -f running\n") != 2 || strings.Count(string(calls), "rm -f stopped\n") != 2 || strings.Count(string(calls), "rmi membrane-") != 2 {
+				if strings.Count(string(calls), "rm -f running\n") != 3 || strings.Count(string(calls), "rm -f stopped\n") != 3 ||
+					!strings.Contains(string(calls), "network rm stale-net") || strings.Count(string(calls), "--filter label=io.membrane.") != 5 || strings.Count(string(calls), "rmi membrane-") != 2 {
 					t.Fatalf("reset missed containers/images: %s", calls)
 				}
 			} else if len(calls) != 0 {
@@ -232,7 +235,7 @@ func TestUpdateBeforeDependencySetup(t *testing.T) {
 		}
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("PATH", home) // No Docker or Colima until setup completes.
+	t.Setenv("PATH", home) // No Docker or Docker Desktop until setup completes.
 	t.Setenv("DOCKER_CONTEXT", "")
 	stdin, err := os.Open(os.DevNull)
 	if err != nil {
@@ -255,7 +258,7 @@ case "$3 $4" in
   "pull --ff-only") : > "$2/scripts/install-linux.sh"; : > "$2/scripts/install-macos.sh" ;;
   *) exit 99 ;;
 esac`)
-	err = Run(true, false, false, "", "", nil, CLIOverrides{})
+	err = Run(true, false, "", nil, CLIOverrides{})
 	if err == nil || (!strings.Contains(err.Error(), "dependency check failed") && !strings.Contains(err.Error(), "run bash")) {
 		t.Fatalf("expected setup offer from updated checkout, got %v", err)
 	}

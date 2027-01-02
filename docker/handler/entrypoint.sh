@@ -9,25 +9,12 @@ test -r "$MEMBRANE_TARGET_CGROUP/cgroup.events"
 test -w "$MEMBRANE_TARGET_CGROUP/cgroup.kill"
 drain_workload
 
-# Count non-loopback interfaces using a glob (avoids ls|grep)
-nonlo_count() {
-    local n=0
-    for _f in /sys/class/net/*; do
-        [ "${_f##*/}" != "lo" ] && n=$((n + 1))
-    done
-    echo "$n"
-}
-
-# Wait for both interfaces
-for i in $(seq 1 150); do
-    [ "$(nonlo_count)" -ge 2 ] && break
-    sleep 0.1
-done
-[ "$(nonlo_count)" -ge 2 ] ||
-    {
-        echo "ERROR: timed out waiting for second network interface"
-        exit 1
-    }
+# The namespace helper moves the peer here before runsc starts.
+INTERNAL_IF=eth1
+DEFAULT_GW_IF=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+[[ -n $DEFAULT_GW_IF && $DEFAULT_GW_IF != "$INTERNAL_IF" ]]
+timeout 15 sh -ec 'until ip -o -4 addr show up dev eth1 2>/dev/null | grep -q " inet "; do sleep .1; done'
+echo "Interfaces: external=$DEFAULT_GW_IF internal=$INTERNAL_IF"
 
 if [ -n "${MEMBRANE_POLICY_FILE:-}" ]; then
     if ! lsms=$(cat /active-lsms); then
@@ -39,23 +26,6 @@ if [ -n "${MEMBRANE_POLICY_FILE:-}" ]; then
         exit 1
     fi
 fi
-
-# Identify internal vs external interface
-DEFAULT_GW_IF=$(ip route | grep '^default' | awk '{print $5}' | head -1)
-INTERNAL_IF=""
-for _f in /sys/class/net/*; do
-    iface="${_f##*/}"
-    [ "$iface" = "lo" ] && continue
-    [ "$iface" != "$DEFAULT_GW_IF" ] && INTERNAL_IF="$iface"
-done
-[ -n "$INTERNAL_IF" ] || {
-    echo "ERROR: could not identify internal interface"
-    exit 1
-}
-echo "Interfaces: external=$DEFAULT_GW_IF internal=$INTERNAL_IF"
-
-# Enable IP forwarding
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 
 DNS_RESOLVER="${MEMBRANE_DNS_RESOLVER:-1.1.1.1}"
 NETWORK_RULES_FILE="${MEMBRANE_NETWORK_RULES_FILE:-/etc/membrane/network-rules.json}"
@@ -176,6 +146,13 @@ table ip membrane {
         ip daddr . meta l4proto . th dport @denied drop
     }
 
+    # A guest can change its routes and addresses. Validate the source
+    # on the trusted peer before connection tracking or redirection.
+    chain verify-peer {
+        type filter hook prerouting priority raw; policy accept;
+        iifname "$INTERNAL_IF" ip saddr != $MEMBRANE_LINK_AGENT counter drop
+    }
+
     # Filter every packet before DNAT, including established connections.
     chain deny-prerouting {
         type filter hook prerouting priority -150; policy accept;
@@ -262,8 +239,13 @@ echo "Firewall rules loaded."
 
 # Block all IPv6 forwarding as a safety net — all nftables rules are
 # IPv4 only so any IPv6 traffic would otherwise be unfiltered.
-ip6tables -P FORWARD DROP 2>/dev/null || true
-ip6tables -P OUTPUT DROP 2>/dev/null || true
+nft -f - <<'EOF'
+table ip6 membrane {
+    chain forward { type filter hook forward priority filter; policy drop; }
+    chain output { type filter hook output priority filter; policy drop; }
+    chain input { type filter hook input priority filter; policy drop; }
+}
+EOF
 
 # Start DNS proxy (updates nftables sets on resolution)
 MEMBRANE_DNS_RESOLVER="$DNS_RESOLVER" MEMBRANE_NETWORK_RULES_FILE="$NETWORK_RULES_FILE" dns-proxy &
@@ -285,14 +267,14 @@ done
 # Use year 9999 for an effectively unbounded lifetime (RFC 5280 section 4.1.2.5);
 # openssl req accepts whole days, so round down from the last representable date.
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
-    -keyout /tmp/ca.key -out /membrane-ca/ca.crt \
+    -keyout /tmp/ca.key -out /membrane-session/ca.crt \
     -days "$((($(date -u -d '9999-12-31' +%s) - $(date +%s)) / 86400))" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -nodes -subj "/CN=membrane-ca" 2>/dev/null
 
 # Place CA into mitmproxy confdir
 mkdir -p /tmp/mitmproxy
-cat /tmp/ca.key /membrane-ca/ca.crt >/tmp/mitmproxy/mitmproxy-ca.pem
+cat /tmp/ca.key /membrane-session/ca.crt >/tmp/mitmproxy/mitmproxy-ca.pem
 echo "CA cert generated."
 
 # Start mitmproxy in transparent mode
@@ -307,16 +289,11 @@ PYTHONUNBUFFERED=1 MEMBRANE_NETWORK_RULES_FILE="$NETWORK_RULES_FILE" mitmdump \
 MITMPROXY_PID=$!
 supervise mitmproxy "$MITMPROXY_PID"
 
-# Wait for mitmproxy to bind its port AND finish loading the addon
-# (timeout 15s). The port-bind alone is insufficient — mitmproxy
-# accepts connections at the kernel level before the addon's
-# _load_rules() and module initialization complete.
+# A direct TCP probe has no original NAT destination and can make the
+# transparent proxy abort startup. The addon signals after listener setup.
 for i in $(seq 1 150); do
     check_children
-    if [ -f /tmp/mitmproxy-addon-loaded ] &&
-        (echo >/dev/tcp/localhost/$MITMPROXY_PORT) 2>/dev/null; then
-        break
-    fi
+    [ -s /tmp/mitmproxy-addon-loaded ] && break
     if [ "$i" -eq 150 ]; then
         echo "ERROR: mitmproxy did not become ready within 15s"
         exit 1
@@ -325,8 +302,7 @@ for i in $(seq 1 150); do
 done
 echo "mitmproxy ready."
 
-if [ -n "${MEMBRANE_TRACE_FILE:-}" ] || [ -n "${MEMBRANE_POLICY_FILE:-}" ]; then
-    rm -f /tmp/tracer-ready
+if [ -n "${MEMBRANE_POLICY_FILE:-}" ]; then
     tracer &
     TRACER_PID=$!
     supervise tracer "$TRACER_PID"

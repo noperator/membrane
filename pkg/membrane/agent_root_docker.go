@@ -91,9 +91,9 @@ func inspectAgentRoot(ctx context.Context, container string, visit func(agentFil
 		return fmt.Errorf("read trusted startup path list; %s: %w", rebuild, err)
 	}
 	reserved := strings.Fields(string(data))
-	// Older entrypoints assume the workspace owner's identity.
+	// Older images lack the runtime readiness gate and inner bridge setup.
 	if !slices.Contains(reserved, startupPaths) || !slices.Contains(reserved, "/usr/local/bin/entrypoint.sh") ||
-		!slices.Contains(reserved, "/usr/local/share/membrane/accounts") {
+		!slices.Contains(reserved, "/usr/local/share/membrane/accounts") || !slices.Contains(reserved, "/usr/sbin/iptables-legacy") {
 		return fmt.Errorf("incomplete trusted startup path list; %s", rebuild)
 	}
 	for _, name := range reserved {
@@ -102,7 +102,7 @@ func inspectAgentRoot(ctx context.Context, container string, visit func(agentFil
 		}
 	}
 	// The CLI transports the small Engine stat requests using the selected
-	// Docker context, including Colima/SSH/TLS, without another client library.
+	// Docker context, including Docker Desktop/SSH/TLS, without another client library.
 	proxy := exec.CommandContext(ctx, "docker", "system", "dial-stdio")
 	var diagnostic bytes.Buffer
 	proxy.Stderr = &diagnostic

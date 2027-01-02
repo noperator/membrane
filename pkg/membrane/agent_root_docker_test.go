@@ -40,7 +40,7 @@ func TestCopyAgentRootDocker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reserved := "/usr/local/share/membrane/startup-paths\n/usr/local/share/membrane/accounts\n/usr/local/bin/entrypoint.sh\n/etc/passwd\n/etc/group\n/usr/lib/startup-runtime\n"
+	reserved := "/usr/local/share/membrane/startup-paths\n/usr/local/share/membrane/accounts\n/usr/sbin/iptables-legacy\n/usr/local/bin/entrypoint.sh\n/etc/passwd\n/etc/group\n/usr/lib/startup-runtime\n"
 	if err := tw.WriteHeader(&tar.Header{Name: "usr/local/share/membrane/startup-paths", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(reserved))}); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestCopyAgentRootDocker(t *testing.T) {
 	}
 
 	t.Run("overlay-and-mount-exclusions", func(t *testing.T) {
-		// Colima shares the workspace but need not share macOS's t.TempDir.
+		// Docker Desktop shares the workspace but need not share macOS's t.TempDir.
 		fixture, err := os.MkdirTemp(".", ".agent-root-test-")
 		if err != nil {
 			t.Fatal(err)

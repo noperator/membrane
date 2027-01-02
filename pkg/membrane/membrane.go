@@ -11,8 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
-
-	"golang.org/x/term"
 )
 
 // CLIOverrides holds config values passed via CLI flags. List fields are
@@ -29,10 +27,9 @@ type CLIOverrides struct {
 
 // Run is the main entry point called from cmd/membrane/main.go.
 // passthrough args are forwarded as the container command.
-func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
-
+func Run(updateRequested, noGlobalConfig bool, sessionIDFile string, passthrough []string, cli CLIOverrides) (retErr error) {
 	if runtime.GOOS == "darwin" {
-		os.Setenv("DOCKER_CONTEXT", "colima-membrane")
+		os.Setenv("DOCKER_CONTEXT", "desktop-linux")
 	}
 
 	repoDir, err := ensureRepo()
@@ -139,18 +136,6 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 		}
 	}
 
-	// Resolve trace log path before starting session (needed for bind mount).
-	traceLogFile := traceLog
-	if trace && traceLogFile == "" {
-		traceLogFile = filepath.Join(s.logsDir, agentImageName+"-"+s.id+".jsonl.gz")
-	}
-	if trace && !filepath.IsAbs(traceLogFile) {
-		traceLogFile, err = filepath.Abs(traceLogFile)
-		if err != nil {
-			return fmt.Errorf("resolve trace log path: %w", err)
-		}
-	}
-
 	policyFile := ""
 	if len(policy) != 0 {
 		policyFile, err = writePolicyFile(s.runtimeDir, policy)
@@ -220,31 +205,20 @@ func Run(updateRequested bool, trace bool, noGlobalConfig bool, traceLog string,
 		s.agentFileMounts = append(s.agentFileMounts, agentFileMount{f.Name(), "/home/agent/.codex/" + codexName})
 	}
 
-	var setupSpinner *spinner
-	if trace && term.IsTerminal(int(os.Stdin.Fd())) {
-		setupSpinner = newSpinner()
-		setupSpinner.Start("Setting up sandbox...")
-	}
-	cleanup, gatewayIP, err := startSession(ctx, &s, cfg, trace, traceLogFile, policyFile)
-	if setupSpinner != nil {
-		setupSpinner.Stop()
-	}
+	progress := newSpinner()
+	progress.Start("Setting up sandbox...")
+	cleanup, err := startSession(ctx, &s, cfg, policyFile)
+	progress.Stop()
 	defer func() {
-		var teardownSpinner *spinner
-		if trace && term.IsTerminal(int(os.Stdin.Fd())) {
-			teardownSpinner = newSpinner()
-			teardownSpinner.Start("Tearing down sandbox...")
-		}
+		progress.Start("Tearing down sandbox...")
 		retErr = errors.Join(retErr, cleanup())
-		if teardownSpinner != nil {
-			teardownSpinner.Stop()
-		}
+		progress.Stop()
 	}()
 	if err != nil {
 		return fmt.Errorf("start session: %w", err)
 	}
 
-	args, err := prepareAgent(ctx, workspaceDir, cfg, passthrough, s, gatewayIP, hasSysbox())
+	args, err := prepareAgent(ctx, workspaceDir, cfg, passthrough, s)
 	if err != nil {
 		return err
 	}

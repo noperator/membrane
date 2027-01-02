@@ -39,7 +39,7 @@ func TestAgentDockerArguments(t *testing.T) {
 		}
 		mounts = append(mounts, directoryMount{Path: "/extra with spaces", Mode: "ro"})
 		args, err := prepareAgent(context.Background(), workspace, cfg, nil,
-			sessionNames{cgroupParent: parent, directoryMounts: mounts}, "172.20.0.2", false)
+			sessionNames{cgroupParent: parent, directoryMounts: mounts})
 		if parent == "" {
 			if err == nil {
 				t.Fatal("accepted a workload without a session cgroup")
@@ -65,8 +65,8 @@ func TestAgentDockerArguments(t *testing.T) {
 		if !slices.Contains(args, "type=bind,src=/extra with spaces,dst=/extra with spaces,readonly") {
 			t.Fatalf("missing readonly additional mount argument: %v", args)
 		}
-		if args[0] != "create" || !strings.Contains(joined, "--cgroup-parent="+parent) {
-			t.Fatalf("missing traced create/parent: %v", args)
+		if args[0] != "create" || !slices.Contains(args, "--runtime=membrane-runsc") || !strings.Contains(joined, "--cgroup-parent="+parent) {
+			t.Fatalf("missing sandbox create/parent: %v", args)
 		}
 		if strings.LastIndex(joined, "--cgroup-parent=") != strings.Index(joined, "--cgroup-parent="+parent) {
 			t.Fatalf("configuration overrode session parent: %v", args)
@@ -87,6 +87,7 @@ func TestHandlerFailureDuringAgentPreparation(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	hostFixtureCommand(t, dir, "docker", `
 case "$1" in
+  logs) echo "dns-proxy exited unexpectedly" ;;
   create) exit 0 ;;
   inspect) touch "$TEST_ROOT/copying"; exec sleep 30 ;;
   wait) while [ ! -e "$TEST_ROOT/copying" ]; do sleep .01; done; echo 137 ;;
@@ -95,7 +96,7 @@ esac`)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := runAgent(ctx, sessionNames{handlerContainer: "handler", agentContainer: "agent"}, []string{"create"})
-	if err == nil || !strings.Contains(err.Error(), "handler exited during session: 137") || ctx.Err() != nil {
+	if err == nil || !strings.Contains(err.Error(), "handler exited during session: 137") || !strings.Contains(err.Error(), "dns-proxy exited unexpectedly") || ctx.Err() != nil {
 		t.Fatalf("handler failure did not interrupt copy-in: %v (context %v)", err, ctx.Err())
 	}
 	if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
@@ -107,23 +108,20 @@ esac`)
 // and service diagnostics regardless of which waiter completes first.
 func TestHandlerFailurePreservesWorkloadExit(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("TEST_ROOT", dir)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	hostFixtureCommand(t, dir, "docker", `
 case "$1" in
-  start) touch "$TEST_ROOT/started"; exit 37 ;;
-  wait) while [ ! -e "$TEST_ROOT/started" ]; do sleep .01; done; echo 1 ;;
   inspect) echo false ;;
-  logs) echo 'dns-proxy exited unexpectedly' ;;
   kill) exit 0 ;;
   *) exit 92 ;;
 esac`)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := runAgent(ctx, sessionNames{agentContainer: "agent", handlerContainer: "handler"}, []string{"start"})
+	agent, handler := make(chan error, 1), make(chan error, 1)
+	agent <- &ExitError{Code: 37}
+	handler <- errors.New("handler exited during session")
+	err, serviceErr := waitForAgent(context.Background(), sessionNames{agentContainer: "agent", handlerContainer: "handler"}, agent, handler)
 	var exitErr *ExitError
-	if !errors.As(err, &exitErr) || exitErr.Code != 37 || !strings.Contains(err.Error(), "dns-proxy exited unexpectedly") {
-		t.Fatalf("lost original failure or service diagnostics: %v", err)
+	if !errors.As(err, &exitErr) || exitErr.Code != 37 || serviceErr == nil {
+		t.Fatalf("lost workload or service failure: %v, %v", err, serviceErr)
 	}
 }
 
@@ -145,7 +143,7 @@ func TestAgentRequiresStartupManifest(t *testing.T) {
 				} else {
 					data := "/usr/local/share/membrane/startup-paths\n/usr/local/bin/entrypoint.sh\n"
 					if mode == "invalid-path" {
-						data += "/usr/local/share/membrane/accounts\n../outside\n"
+						data += "/usr/local/share/membrane/accounts\n/usr/sbin/iptables-legacy\n../outside\n"
 					}
 					header := &tar.Header{Name: "startup-paths", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(data))}
 					if mode == "symlink" {
@@ -195,7 +193,7 @@ func TestSessionScopeAndTeardown(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("native host command fixtures")
 	}
-	for _, mode := range []string{"network-only", "policy", "tracing", "old-addon", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
+	for _, mode := range []string{"network-only", "policy", "link-failure", "old-addon", "kill-failure", "drain-failure", "rm-failure", "unauthorized"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -245,7 +243,8 @@ case "$1 $2" in
   'info --format') echo "2 $DRIVER" ;;
   'rm -f') if [ "$MODE" = rm-failure ]; then exit 1; fi ;;
   'container ls') if [ "$MODE" = rm-failure ]; then echo agent; fi ;;
-  'run -d') printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
+  'run -d') case "$*" in *--network=none*) printf '%064d\n' 1; exit ;; esac; printf '%s\n' "$@" > "$TEST_ROOT/handler-args" ;;
+  'run --rm') if [ "$MODE" = link-failure ]; then exit 1; fi ;;
   'exec handler') if [ "$MODE" = old-addon ] && [ "$3" = grep ]; then exit 1; fi ;;
   'logs -f') exec sleep 300 ;;
   'inspect -f') echo 172.20.0.2 ;;
@@ -255,7 +254,7 @@ esac`)
 				t.Fatal(err)
 			}
 			s.id, s.agentContainer, s.handlerContainer = "0123456789abcdef", "agent", "handler"
-			s.internalNetwork, s.externalNetwork, s.caVolume = "internal", "external", "ca"
+			s.linkContainer, s.externalNetwork, s.sessionVolume = "internal", "external", "session"
 			s.policyRoots = map[int]string{0: dir, 2: "/extra with spaces"}
 			policy := ""
 			if mode == "policy" {
@@ -269,7 +268,17 @@ esac`)
 					t.Fatal(err)
 				}
 			}
-			cleanup, _, err := startSession(context.Background(), &s, cfg, mode == "tracing", filepath.Join(dir, "trace.gz"), policy)
+			cleanup, err := startSession(context.Background(), &s, cfg, policy)
+			// Interrupted link setup must tear down its holder without creating an agent.
+			if mode == "link-failure" {
+				cleanupErr := cleanup()
+				calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+				if cleanupErr != nil || err == nil || !strings.Contains(err.Error(), "create private veth") ||
+					!strings.Contains(string(calls), "docker rm -f internal") || strings.Contains(string(calls), "docker create") {
+					t.Fatalf("unsafe link failure: %v %v %s", err, cleanupErr, calls)
+				}
+				return
+			}
 			if mode == "old-addon" {
 				if cleanupErr := cleanup(); cleanupErr != nil || err == nil || !strings.Contains(err.Error(), "rebuild membrane-handler") {
 					t.Fatalf("unsafe legacy handler startup: %v (cleanup %v)", err, cleanupErr)
@@ -289,7 +298,7 @@ esac`)
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"--cgroupns=private", "type=bind,src=" + path + ",dst=/workload-cgroup", "MEMBRANE_TARGET_CGROUP=/workload-cgroup"} {
+			for _, want := range []string{"--runtime=runc", "--cgroupns=private", "type=bind,src=" + path + ",dst=/workload-cgroup", "MEMBRANE_TARGET_CGROUP=/workload-cgroup"} {
 				if !strings.Contains(string(args), want) {
 					t.Errorf("missing scoped mount setting %q: %s", want, args)
 				}
@@ -299,7 +308,7 @@ esac`)
 					t.Errorf("unexpected handler setting %q: %s", forbidden, args)
 				}
 			}
-			if strings.Contains(string(args), "--cap-add=BPF") != (mode == "policy" || mode == "tracing") {
+			if strings.Contains(string(args), "--cap-add=BPF") != (mode == "policy") {
 				t.Errorf("BPF capabilities do not match requested features: %s", args)
 			}
 			if mode == "policy" {
@@ -339,7 +348,7 @@ esac`)
 				t.Fatal(err)
 			}
 			last := -1
-			for _, step := range []string{"docker rm -f agent", "kill-and-drain", "docker stop -t 10 handler", "docker rm handler", "remove-cgroup", "docker network rm internal", "docker network rm external", "docker volume rm ca"} {
+			for _, step := range []string{"docker rm -f agent", "kill-and-drain", "docker stop -t 10 handler", "docker rm handler", "remove-cgroup", "docker rm -f internal", "docker network rm external", "docker volume rm session"} {
 				if step == "kill-and-drain" && mode == "network-only" {
 					continue
 				}
@@ -368,7 +377,7 @@ func TestSessionFilesIsolation(t *testing.T) {
 	// Prefixes identify containers only. Session resources keep their stable names.
 	if first.agentContainer != "membrane-agent-"+first.id || first.handlerContainer != "membrane-handler-"+first.id ||
 		second.agentContainer != "app.1-membrane-agent-"+second.id || second.handlerContainer != "app.1-membrane-handler-"+second.id ||
-		second.internalNetwork != "membrane-internal-"+second.id || filepath.Base(second.dir) != second.id {
+		second.linkContainer != "membrane-link-"+second.id || filepath.Base(second.dir) != second.id {
 		t.Fatal("unexpected session names")
 	}
 	for _, prefix := range []string{"-bad", "a/b", "a b", ".bad", "x$"} {
@@ -446,12 +455,11 @@ func TestPublishedConnectionLifecycle(t *testing.T) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	hostFixtureCommand(t, dir, "docker", `
 case "$*" in
-  'inspect -f {{(index .NetworkSettings.Networks "membrane-internal-test").IPAddress}} app-membrane-agent-test') echo 192.0.2.17 ;;
-  'exec -i app-membrane-handler-test /usr/local/bin/membrane-forward 192.0.2.17:8080')
+  'exec -i app-membrane-handler-test /usr/local/bin/membrane-forward 198.18.0.2:8080')
     while read -r line; do printf '%x\r\n%s\r\n' "${#line}" "$line"; done ;;
   *) exit 99 ;;
 esac`)
-	s := sessionNames{internalNetwork: "membrane-internal-test", agentContainer: "app-membrane-agent-test", handlerContainer: "app-membrane-handler-test"}
+	s := sessionNames{agentContainer: "app-membrane-agent-test", handlerContainer: "app-membrane-handler-test"}
 	probe, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

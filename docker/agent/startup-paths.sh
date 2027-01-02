@@ -23,8 +23,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
     # Absolute invocations need only their actual path and resolved image target.
     # mkdir/dirname are build-time helpers, unused by the bundled startup path.
     for command in bash sh ip sysctl cp update-ca-certificates getent groupmod usermod chown \
-        /usr/sbin/capsh /usr/sbin/gosu dockerd containerd /usr/bin/crun runc docker-init docker-proxy containerd-shim-runc-v2 \
-        iptables ip6tables seq sleep \
+        /usr/sbin/capsh /usr/sbin/gosu dockerd containerd runc docker docker-init docker-proxy containerd-shim-runc-v2 \
+        iptables iptables-legacy ip6tables seq sleep \
         mktemp rm ln basename readlink sed find sort openssl chmod cat run-parts wc mv; do
         program=$(command -v "$command")
         readlink -f "$program"

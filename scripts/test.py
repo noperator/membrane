@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration tests against real Docker/Sysbox. Use --list to find a group."""
+"""Integration tests against real Docker/gVisor. Use --list to find a group."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import gzip
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import pty
@@ -23,7 +24,6 @@ import tempfile
 import termios
 import time
 import traceback
-import zlib
 from typing import Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -99,10 +99,10 @@ def run(ctx, args, *, cwd=None, env=None, input=None, timeout=120, expected=0):
 
 
 def membrane(ctx, command, *, options=(), **kwargs):
-    """Run an ordinary non-tracing workload and retain its session ID for logs."""
+    """Run an ordinary workload and retain its session ID for logs."""
     trust_fixture(ctx, kwargs.get("cwd", ctx.workdir), kwargs.get("env", ctx.environment))
     ctx.invocation += 1
-    return run(ctx, [ctx.membrane_cmd, "--no-trace", "--no-global-config",
+    return run(ctx, [ctx.membrane_cmd, "--no-global-config",
                      f"--session-id-file={ctx.workdir / f'session-id-{ctx.invocation}'}",
                      *options, "--", *command], **kwargs)
 
@@ -114,11 +114,6 @@ def isolated_home(ctx, home):
     (state / "src").symlink_to(REPO_ROOT, target_is_directory=True)
     env = dict(ctx.environment, HOME=str(home))
     env.setdefault("DOCKER_CONFIG", str(Path.home() / ".docker"))
-    if sys.platform == "darwin" and not env.get("COLIMA_HOME"):
-        colima_home = Path.home() / ".colima"
-        if not colima_home.is_dir():
-            colima_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "colima"
-        env["COLIMA_HOME"] = str(colima_home)
     return env
 
 
@@ -180,7 +175,7 @@ def group_1(ctx):
          'https://httpbin.org/anything/root', method='POST')
     exit_status(ctx, '1C session CA remains trusted in year 9999', 0,
                 ['sh', '-c', 'openssl verify -attime "$(date -u -d 9999-01-01 +%s)" '
-                 '-CAfile /etc/ssl/certs/ca-certificates.crt /membrane-ca/ca.crt'])
+                 '-CAfile /etc/ssl/certs/ca-certificates.crt /membrane-session/ca.crt'])
 
 
 def group_2(ctx):
@@ -371,20 +366,60 @@ def group_12(ctx):
                  'https://httpbin.org' + path)
 
 
+def https_policy(ctx, *, by_ip=False, port=443, path="/anything/posts"):
+    # The peer needs an address before the CLI parses a /32 rule. Pre-create
+    # the handler's external bridge and let Docker DNS resolve the peer alias.
+    # The agent still has only its normal, isolated internal network.
+    host = "origin.test"
+    network = ctx.workdir.name
+    with ExitStack() as cleanup:
+        run(ctx, ["docker", "network", "create", network])
+        cleanup.callback(run, ctx, ["docker", "network", "rm", network])
+        peer = run(ctx, ["docker", "run", "-d", "--runtime=runc", "--network", network,
+                         "--network-alias", host, "-w", "/tmp", "--entrypoint=python3",
+                         "membrane-handler", "-c", (REPO_ROOT / "scripts/testdata/https-peer.py").read_text(),
+                         host, str(port)]).stdout.strip()
+        cleanup.callback(run, ctx, ["docker", "rm", "-f", peer])
+        ip = inspect(ctx, peer)["NetworkSettings"]["Networks"][network]["IPAddress"]
+        cert = run(ctx, ["docker", "exec", peer, "timeout", "10", "sh", "-ec",
+                         "until test -f ready; do sleep .1; done; cat cert.pem"]).stdout
+        config(ctx, json.dumps({"dns_resolver": "127.0.0.11", "allow": [
+            {"dest": ip if by_ip else host, "http": [{"methods": ["GET"], "paths": [path]}]}]}))
+        env = session_docker_env(ctx, external=network)
+        with Session(ctx, ctx.workdir, ["sh", "-ec",
+                     "touch ready; until test -f continue; do sleep .1; done"],
+                     env=env) as session:
+            session.wait_for("ready")
+            handler = "membrane-handler-" + session.id
+            source = inspect(ctx, handler)["NetworkSettings"]["Networks"][network]["IPAddress"]
+            # Trust only the disposable origin in this handler. The client
+            # still verifies the intercepted certificate against the session CA.
+            run(ctx, ["docker", "exec", "-i", handler, "sh", "-ec",
+                      'cat >> "$(python3 -m certifi)"'], input=cert)
+            curl = ["docker", "exec", "--user", "agent", "membrane-agent-" + session.id,
+                    "curl", "-sS", "-m", "5", "-w", "%{http_code} %{remote_ip}"]
+            if by_ip:
+                curl += ["--resolve", f"{host}:{port}:{ip}"]
+            for method, target, status in (("GET", path + "/", 200), ("GET", "/", 403),
+                                           ("POST", path + "/", 403)):
+                response = run(ctx, [*curl, "-X", method, f"https://{host}:{port}{target}"])
+                body, _, result = response.stdout.rpartition("\n")
+                check(ctx, result == f"{status} {ip}" and
+                      (body == "fixture response" if status == 200 else body.startswith("Blocked by Membrane:")),
+                      f"{method} {target} on {ip}:{port} returned {status} and expected body")
+            if not by_ip:
+                names = run(ctx, ["docker", "exec", handler, "cat", "/tmp/membrane-dns-map.json"])
+                check(ctx, json.loads(names.stdout).get(ip) == host, "handler DNS proxy resolved the origin")
+            session.release()
+            session.wait()
+        authority = host if port == 443 else f"{host}:{port}"
+        requests = run(ctx, ["docker", "logs", peer]).stdout.splitlines()
+        check(ctx, requests == [f"{source} {host} {authority} GET {path}/"],
+              "only the allowed request reached the peer with the expected handler IP, SNI and Host")
+
+
 def group_13(ctx):
-    config(ctx, """allow:
-  - dest: httpbin.org
-    http:
-      - methods: [GET]
-        paths:
-          - /anything/posts
-""")
-    http(ctx, '13A host-type http rules GET /anything/posts/ allowed', '200',
-         'https://httpbin.org/anything/posts/')
-    http(ctx, '13B host-type http rules GET / blocked', '403',
-         'https://httpbin.org/')
-    http(ctx, '13C host-type http rules POST /anything/posts/ blocked', '403',
-         'https://httpbin.org/anything/posts/', method='POST')
+    https_policy(ctx)
 
 
 def group_14(ctx):
@@ -392,20 +427,7 @@ def group_14(ctx):
 
 
 def group_15(ctx):
-    ip = socket.gethostbyname('httpbin.org')
-    config(ctx, f"""allow:
-  - dest: {ip}
-    http:
-      - methods: [GET]
-        paths:
-          - /anything/posts
-""")
-    http(ctx, '15A CIDR http rules GET /anything/posts/ allowed', '200',
-         'https://httpbin.org/anything/posts/', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
-    http(ctx, '15B CIDR http rules GET / blocked', '403',
-         'https://httpbin.org/', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
-    http(ctx, '15C CIDR http rules POST /anything/posts/ blocked (wrong method)', '403',
-         'https://httpbin.org/anything/posts/', method='POST', curl_options=['--resolve', f'httpbin.org:443:{ip}'])
+    https_policy(ctx, by_ip=True)
 
 
 def group_16(ctx):
@@ -528,17 +550,7 @@ def group_21(ctx):
 
 
 def group_22(ctx):
-    config(ctx, """allow:
-  - dest: portquiz.takao-tech.com
-    http:
-      - methods: [GET]
-        paths:
-          - /allowed
-""")
-    http(ctx, '22A http rules enforced on non-standard port 8443', '403',
-         'https://portquiz.takao-tech.com:8443/')
-    http(ctx, '22B http rules allow correct path on non-standard port 8443', 'HTTP',
-         'https://portquiz.takao-tech.com:8443/allowed/')
+    https_policy(ctx, port=8443, path="/allowed")
 
 
 def group_23(ctx):
@@ -688,53 +700,21 @@ class Session:
                     self.terminal = None
 
 
-def trace_events(ctx, path):
-    # Reading to EOF verifies the gzip CRC/trailer and every JSONL record.
-    with gzip.open(path, "rt") as stream:
-        events = [json.loads(line) for line in stream]
-    check(ctx, bool(events), "valid nonempty gzip JSONL: " + str(path))
-    return events
-
-
-def check_events(ctx, events, token, port, output, executable="./trace-workload"):
-    check(ctx, any(e.get("type") == "process_exec" and e.get("argv", "").startswith(executable + " " + token + " ")
-              for e in events), token + ": first exec")
-    check(ctx, any(e.get("type") == "file_open" and e.get("path") == "/tmp/" + token + ".write"
-              and e["flags"] & 3 in (1, 2)
-              for e in events), token + ": immediate write-open")
-    check(ctx, any(e.get("type") == "socket_connect" and e.get("daddr") == "198.51.100.7" and e.get("dport") == port
-              for e in events), token + ": IPv4 connect")
-    check(ctx, any(e.get("type") == "socket_connect" and e.get("family") == 2
-              and e.get("daddr") == "127.0.0.1" and e.get("dport") == port + 10
-              for e in events), token + ": IPv4 loopback connect")
-    if "IPV6 " + token + " true" in output:
-        check(ctx, any(e.get("type") == "socket_connect" and e.get("daddr") == "2001:db8::7" and e.get("dport") == port
-                  for e in events), token + ": IPv6 connect")
-        check(ctx, all(any(e.get("type") == "socket_connect" and e.get("family") == 10
-                      and e.get("daddr") == addr and e.get("dport") == port + 10
-                      for e in events) for addr in ("::1", "127.0.0.1")),
-              token + ": IPv6 loopback and mapped-loopback connects")
-    else:
-        check(ctx, "IPV6 " + token + " false" in output, token + ": IPv6 availability reported")
-        ctx.output.append("SKIP " + token + ": kernel cannot create IPv6 sockets")
-
-
 def inspect(ctx, name):
     return json.loads(run(ctx, ["docker", "inspect", name]).stdout)[0]
 
 
-def check_handler(ctx, session, traced=True, policy=False):
+def check_handler(ctx, session, policy=False):
     data = inspect(ctx, "membrane-handler-" + session.id)
     cfg = data["HostConfig"]
     caps = {c.removeprefix("CAP_") for c in cfg.get("CapAdd") or []}
-    expected = {"NET_ADMIN", "BPF", "PERFMON"} if traced or policy else {"NET_ADMIN"}
-    check(ctx, caps == expected and not cfg["Privileged"] and cfg["PidMode"] != "host"
+    expected = {"NET_ADMIN", "BPF", "PERFMON"} if policy else {"NET_ADMIN"}
+    check(ctx, cfg["Runtime"] == "runc" and caps == expected and not cfg["Privileged"] and cfg["PidMode"] != "host"
           and cfg["CgroupnsMode"] == "private", "handler capabilities and namespaces")
     mounts = {m["Destination"]: m for m in data["Mounts"]}
     check(ctx, "/sys/fs/cgroup" not in mounts
-          and ("/sys/kernel/tracing" in mounts) == traced
-          and (not traced or not mounts["/sys/kernel/tracing"]["RW"])
-          and ("/trace" in mounts) == traced, "tracing mounts match --no-trace setting")
+          and "/sys/kernel/tracing" not in mounts and "/trace" not in mounts,
+          "no partial syscall tracing or broad cgroup mount")
     parent = inspect(ctx, "membrane-agent-" + session.id)["HostConfig"]["CgroupParent"]
     check(ctx, mounts["/workload-cgroup"]["Source"] == "/sys/fs/cgroup/" + parent.lstrip("/")
           and mounts["/workload-cgroup"]["RW"]
@@ -762,9 +742,9 @@ def cgroup_names(session_id):
 
 
 def cleaned(ctx, session, prefix=""):
-    host_prefix = ["colima", "ssh", "--profile", "membrane", "--"] if sys.platform == "darwin" else []
+    host_prefix = host_root()
     resources = (("container", prefix + "membrane-agent"), ("container", prefix + "membrane-handler"),
-                 ("network", "membrane-internal"), ("network", "membrane-external"), ("volume", "membrane-ca"))
+                 ("container", "membrane-link"), ("network", "membrane-external"), ("volume", "membrane-session"))
     check(ctx, all(run(ctx, ["docker", kind, "inspect", name + "-" + session.id], expected=None).returncode != 0
               for kind, name in resources), session.directory.name + ": session Docker resources removed")
     check(ctx, all(run(ctx, [*host_prefix, "test", "!", "-d", "/sys/fs/cgroup/" + name], expected=None).returncode == 0
@@ -777,19 +757,19 @@ def cleaned(ctx, session, prefix=""):
         ctx.output.append(f"SKIP {session.directory.name}: policy pin directory check requires access to /sys/fs/bpf")
 
 
-def build_trace_workload(ctx):
+def build_session_workload(ctx):
     info = json.loads(run(ctx, ["docker", "info", "--format", "{{json .}}"]).stdout)
-    check(ctx, "sysbox-runc" in info["Runtimes"], "Sysbox runtime available")
+    check(ctx, "membrane-runsc" in info["Runtimes"], "gVisor runtime available")
     ctx.output.append("ENV kernel=" + info["KernelVersion"] + " driver=" + info["CgroupDriver"] + " cgroup=" + info["CgroupVersion"])
     arch = {"aarch64": "arm64", "x86_64": "amd64"}.get(info["Architecture"], info["Architecture"])
-    run(ctx, ["go", "build", "-buildvcs=false", "-o", str(ctx.workdir / "trace-workload"),
-              str(REPO_ROOT / "scripts/testdata/trace-workload.go")],
+    run(ctx, ["go", "build", "-buildvcs=false", "-o", str(ctx.workdir / "session-workload"),
+              str(REPO_ROOT / "scripts/testdata/session-workload.go")],
         env=dict(ctx.environment, CGO_ENABLED="0", GOOS="linux", GOARCH=arch))
 
 
-def trace_docker_env(ctx):
+def session_docker_env(ctx, *, external=None):
     # Pass through to real Docker. Hold one start to inspect pre-workload state;
-    # separately remove tracing capabilities to exercise a real loader failure.
+    # separately remove policy capabilities to exercise a real loader failure.
     wrapper = ctx.workdir / "bin"
     wrapper.mkdir()
     shim = wrapper / "docker"
@@ -797,13 +777,17 @@ def trace_docker_env(ctx):
 import os, sys, time, subprocess
 from pathlib import Path
 args = sys.argv[1:]
+if os.getenv("FAIL_RELEASE") and args[0] == "exec" and args[-2:] == ["touch", "/membrane-session/runtime-ready"]:
+    sys.exit("injected readiness failure")
 artifacts = os.getenv("BPF_FAILURE_ARTIFACTS")
 if artifacts and args[0] == "create":
     (Path(artifacts) / "agent-created").touch()
 if artifacts and args[0] == "rm" and args[-1].startswith("membrane-handler-"):
     logs = subprocess.run([{shutil.which("docker")!r}, "logs", args[-1]], capture_output=True, text=True)
     (Path(artifacts) / "failed-handler.log").write_text(logs.stdout + logs.stderr)
-if args[0] == "run" and "membrane-handler" in args:
+if args[0] == "run" and "--name" in args and "membrane-handler" in args and "--cgroupns=private" in args:
+    if {external!r}:
+        args[args.index("--network") + 1] = {external!r}
     if os.getenv("FAIL_BPF"):
         args = [a for a in args if a not in ("--cap-add=BPF", "--cap-add=PERFMON")]
     if os.getenv("TEST_LSM_FILE"):
@@ -827,30 +811,40 @@ os.execv({shutil.which("docker")!r}, ["docker"] + args)
     return dict(ctx.environment, PATH=str(wrapper) + os.pathsep + ctx.environment["PATH"])
 
 
-def trace_session(ctx, token, port, *, traced=True, dind=False, env=None, terminal=False):
-    directory = ctx.workdir / token
+def held_session(ctx, name, *, dind=False, env=None, terminal=False):
+    directory = ctx.workdir / name
     directory.mkdir()
-    shutil.copy2(ctx.workdir / "trace-workload", directory / "trace-workload")
-    options = ["--trace-log=" + str(directory / "trace.jsonl.gz")]
-    if not traced:
-        options.append("--no-trace")
-    command = ["./trace-workload", token, str(port), "tty" if terminal else "hold"]
+    shutil.copy2(ctx.workdir / "session-workload", directory / "session-workload")
+    command = ["./session-workload", "tty" if terminal else "hold"]
     if dind:
-        (directory / ".membrane.yaml").write_text("readonly: [trace-workload]\n")
-        command.append("dind")
-    return Session(ctx, directory, command, options=options, env=env, terminal=terminal)
+        (directory / ".membrane.yaml").write_text("readonly: [session-workload]\n")
+        # Keep a nested descendant alive when the outer workload exits.
+        command = ["bash", "-eo", "pipefail", "-c", """
+./session-workload hold
+tar cf - session-workload | docker import - session-test
+docker run --rm session-test /session-workload
+echo 'inner command completed'
+docker run -d --name held session-test /session-workload hold
+docker inspect -f 'held running={{.State.Running}}' held
+"""]
+    return Session(ctx, directory, command, env=env, terminal=terminal)
 
 
 def group_25(ctx):
     base = ctx.workdir
-    host_prefix = ["colima", "ssh", "--profile", "membrane", "--"] if sys.platform == "darwin" else []
-    build_trace_workload(ctx)
-    env = trace_docker_env(ctx)
+    host_prefix = host_root()
+    build_session_workload(ctx)
+    env = session_docker_env(ctx)
     with ExitStack() as sessions:
-        a = sessions.enter_context(trace_session(
-            ctx, "trace-a", 45101, dind=True, env=dict(env, CHECK_START=str(base / "trace-a"))))
+        a = sessions.enter_context(held_session(
+            ctx, "session-a", dind=True, env=dict(env, CHECK_START=str(base / "session-a"))))
         a.wait_for("before-start")
         agent, handler = inspect(ctx, "membrane-agent-" + a.id), check_handler(ctx, a, policy=True)
+        # A writable agent mount would let a guest forge the trusted startup signal.
+        for container, writable in ((handler, True), (agent, False)):
+            mount = next(m for m in container["Mounts"] if m["Destination"] == "/membrane-session")
+            check(ctx, mount["Name"] == "membrane-session-" + a.id and mount["RW"] == writable,
+                  "session volume access for " + container["Name"])
         parent = agent["HostConfig"]["CgroupParent"]
         cgroup = "/sys/fs/cgroup/" + parent.lstrip("/")
         check(ctx, agent["State"]["Status"] == "created" and agent["State"]["Pid"] == 0
@@ -860,32 +854,20 @@ def group_25(ctx):
               and run(ctx, ["docker", "exec", "membrane-handler-" + a.id, "test", "-f", "/tmp/tracer-ready"], expected=None).returncode == 0,
               "BPF scoped and ready before docker start")
         a.release("start")
-        a.wait_for("trace-a.first")
+        a.wait_for("ready")
         pid = inspect(ctx, "membrane-agent-" + a.id)["State"]["Pid"]
         check(ctx, run(ctx, [*host_prefix, "cat", f"/proc/{pid}/cgroup"]).stdout.strip().startswith("0::/" + parent.lstrip("/") + "/"),
               "workload runs beneath pre-created parent")
-        b = sessions.enter_context(trace_session(ctx, "trace-b", 45102))
-        b.wait_for("trace-b.first")
+        b = sessions.enter_context(held_session(ctx, "session-b"))
+        b.wait_for("ready")
         check_handler(ctx, b)
-        run(ctx, ["docker", "run", "--rm", "--network=none", "-v", str(base / "trace-workload") + ":/probe:ro",
-               "--entrypoint=/probe", "membrane-agent", "trace-other", "45301"])
         a.release()
         output_a = a.wait()  # Keep B active through A's inner Docker workload.
         b.release()
-        output_b = b.wait()
-        events_a, events_b = trace_events(ctx, a.directory / "trace.jsonl.gz"), trace_events(ctx, b.directory / "trace.jsonl.gz")
-        check_events(ctx, events_a, "trace-a", 45101, output_a)
-        check_events(ctx, events_b, "trace-b", 45102, output_b)
-        check(ctx, any(e.get("type") == "file_open" and e.get("path") == str(a.directory.resolve() / "trace-a.first")
-                  for e in events_a), "workspace file opens use the canonical host path")
-        check(ctx, any(e.get("type") == "file_open" and e.get("path") == "/etc/hostname"
-                  and e["flags"] & 3 == 0 for e in events_a), "read-only file opens recorded")
-        check(ctx, "trace-b" not in json.dumps(events_a) and "trace-a" not in json.dumps(events_b)
-              and "trace-other" not in json.dumps(events_a + events_b), "concurrent sessions and unrelated container isolated")
-        check(ctx, "DIND trace-a ok" in output_a, "inner Docker workload completed")
+        b.wait()
+        check(ctx, "inner command completed" in output_a, "inner Docker workload completed")
         check(ctx, "held running=true" in output_a and (a.directory / "drained").exists(),
               "live nested Docker descendant drained before stopping the enforcement handler")
-        check_events(ctx, events_a, "inner-trace-a", 45201, output_a, executable="/probe")
         cleaned(ctx, a)
         cleaned(ctx, b)
 
@@ -911,7 +893,7 @@ def copy_policy_workload(directory):
 
 
 def filesystem_case(ctx, sealed):
-    build_trace_workload(ctx)
+    build_session_workload(ctx)
     base = ctx.workdir
     (base / "secrets/sub").mkdir(parents=True)
     for path, data in (("protected", "protected data\n"), ("secrets/api-key.txt", "api-key-value\n"),
@@ -919,7 +901,7 @@ def filesystem_case(ctx, sealed):
         (base / path).write_text(data)
     (base / "symlink").symlink_to("protected")
     os.link(base / "protected", base / "hardlink")
-    shutil.copy2(base / "trace-workload", base / "protected-exec")
+    shutil.copy2(base / "session-workload", base / "protected-exec")
     config(ctx, ("sealed" if sealed else "readonly") + ":\n  - protected\n  - protected-exec\n  - secrets/\n")
     copy_policy_workload(base)
     # Linux xattr APIs are absent from macOS Python. Prepare metadata using
@@ -928,40 +910,107 @@ def filesystem_case(ctx, sealed):
                          "-w", str(base.resolve()), "--entrypoint=python3", "membrane-agent",
                          "policy-workload.py", "prepare"])
     ctx.output.extend(line for line in prepared.stdout.splitlines() if line.startswith(("PASS ", "SKIP ")))
-    with Session(ctx, base, ["sudo", "python3", "policy-workload.py",
-                            "sealed" if sealed else "readonly"], options=["--no-trace"]) as session:
-        session.wait_for("ready")
-        check(ctx, (base / "protected").read_text() == "protected data\n", "host can read protected object")
-        (base / "protected").write_text("host modified protected object\n")
-        (base / "secrets/api-key.txt").write_text("host modified child\n")
-        (base / "host-new").write_text("host\n")
-        check(ctx, (base / "protected").read_text().startswith("host modified"), "host can modify enrolled objects")
-        session.release()
-        output = session.wait()
-        ctx.output.extend(line for line in output.splitlines() if line.startswith("PASS "))
-        cleaned(ctx, session)
+    protected = base / "protected"
+    # Compare the backing files directly. On Docker Desktop also check the VM's
+    # view, including Linux xattrs and ACLs unavailable to macOS Python.
+    # Send the code over stdin so the guest cannot edit the observer.
+    def host_state():
+        script = f"""import errno, hashlib, json, os, sys
+from pathlib import Path
+os.chdir({str(base.resolve())!r})
+state = {{}}
+for name in ("protected", "hardlink", "protected-exec", "secrets", "secrets/api-key.txt", "secrets/sub"):
+    p = Path(name)
+    if p.is_dir():
+        data = sorted(os.listdir(p))
+        s = p.lstat()
+    else:
+        content = p.read_bytes()
+        s = p.lstat()
+        # VirtioFS can return the old length on the first read following
+        # a Mac write. Never baseline a short read or retry a digest mismatch.
+        if len(content) != s.st_size:
+            content = p.read_bytes()
+            if len(content) != s.st_size:
+                raise RuntimeError("inconsistent host file size: " + name)
+        data = hashlib.sha256(content).hexdigest()
+    attrs = {{}}
+    if name == "protected" and sys.platform == "linux":
+        for key in ("user.membrane", "system.posix_acl_access"):
+            try:
+                attrs[key] = os.getxattr(p, key).hex()
+            except OSError as error:
+                if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+    state[name] = dict(dev=s.st_dev, ino=s.st_ino, mode=oct(s.st_mode), uid=s.st_uid,
+                       gid=s.st_gid, nlink=s.st_nlink, size=s.st_size, mtime=s.st_mtime_ns,
+                       ctime=s.st_ctime_ns, data=data, attrs=attrs)
+print(json.dumps(state))
+"""
+        state = json.loads(run(ctx, [sys.executable, "-I", "-"], input=script).stdout)
+        if sys.platform == "darwin":
+            vm = ["docker", "run", "--rm", "--runtime=runc", "--network=none", "-i",
+                  "--mount", f"type=bind,src={base.resolve()},dst={base.resolve()},readonly",
+                  "--entrypoint=python3", "membrane-handler", "-I", "-"]
+            linux = json.loads(run(ctx, vm, input=script).stdout)
+            state.update({"desktop/" + name: fields for name, fields in linux.items()})
+        return state
+
+    def check_host(stage):
+        actual = host_state()
+        changes = [f"{name} {key}: {value} -> {actual[name][key]}"
+                   for name, fields in expected.items() for key, value in fields.items()
+                   if value != actual[name][key]]
+        if changes:
+            raise TestFailure(f"protected host state changed {stage}\n" + "\n".join(changes))
+        ctx.output.append(f"PASS protected host contents and metadata unchanged {stage}")
+
+    expected = host_state()
+    linux_file = "desktop/protected" if sys.platform == "darwin" else "protected"
+    for marker, key in (("xattr-supported", "user.membrane"), ("acl-supported", "system.posix_acl_access")):
+        if (base / marker).exists():
+            check(ctx, key in expected[linux_file]["attrs"], "host observes seeded " + key)
+    try:
+        with Session(ctx, base, ["sudo", "python3", "policy-workload.py",
+                                "sealed" if sealed else "readonly"]) as session:
+            session.wait_for("ready")
+            check(ctx, protected.read_text() == "protected data\n", "host can read protected object")
+            check_host("during session")
+            protected.write_text("host modified protected object\n")
+            edited = protected.stat()
+            (base / "secrets/api-key.txt").write_text("host modified child\n")
+            (base / "host-new").write_text("host\n")
+            check(ctx, protected.read_text().startswith("host modified"), "host can modify enrolled objects")
+            expected = host_state()
+            session.release()
+            output = session.wait()
+            ctx.output.extend(line for line in output.splitlines() if line.startswith("PASS "))
+            cleaned(ctx, session)
+    finally:
+        pending = sys.exc_info()[1]
+        try:
+            check_host("after teardown")
+        except TestFailure as error:
+            if pending is None:
+                raise
+            ctx.output.append("FAIL " + str(error))
+    # Reopen after the workload exits so a stale guest page cannot hide writeback.
+    with protected.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as view:
+        after = os.fstat(f.fileno())
+        check(ctx, os.path.samestat(edited, after) and view[:] == b"host modified protected object\n"
+              and (after.st_size, after.st_mode, after.st_uid, after.st_gid, after.st_mtime_ns) ==
+                  (edited.st_size, edited.st_mode, edited.st_uid, edited.st_gid, edited.st_mtime_ns),
+              "host mapping and metadata unchanged after exit")
 
 
 def group_28(ctx):
-    build_trace_workload(ctx)
-    with trace_session(ctx, "trace-disabled", 45103, traced=False) as n:
-        n.wait_for("trace-disabled.first")
-        check_handler(ctx, n, traced=False)
-        n.release()
-        n.wait()
-        check(ctx, not (n.directory / "trace.jsonl.gz").exists(), "--no-trace produces no trace file")
-        cleaned(ctx, n)
-
-    env = trace_docker_env(ctx)
-    with trace_session(ctx, "trace-failed", 45105, env=dict(env, FAIL_BPF="1", BPF_FAILURE_ARTIFACTS=str(ctx.workdir / "trace-failed"))) as failed:
-        failed_output = failed.wait(expected=None, timeout=60)
-        check(ctx, failed.process.returncode != 0 and "load eBPF objects" in failed_output,
-              "BPF load failure aborts setup clearly")
-        check(ctx, not (failed.directory / "trace-failed.first").exists(), "failed loading never starts workload")
-        check(ctx, not (failed.directory / "agent-created").exists()
-              and "Handler ready." not in (failed.directory / "failed-handler.log").read_text(),
-              "failed tracing neither signals ready nor creates agent")
-        cleaned(ctx, failed)
+    # A failed readiness signal must abort startup and clean up even after runsc starts.
+    env = dict(session_docker_env(ctx), FAIL_RELEASE="1")
+    with Session(ctx, ctx.workdir, ["touch", "started"], env=env) as session:
+        output = session.wait(expected=None)
+        check(ctx, session.process.returncode != 0 and "injected readiness failure" in output
+              and not (ctx.workdir / "started").exists(), "failed release prevents workload execution")
+        cleaned(ctx, session)
 
 
 def group_29(ctx):
@@ -988,7 +1037,7 @@ while [ ! -e continue ]; do sleep 0.1; done
     for launch in (directory, link):
         # Preserve the logical launch path so Run's existing EvalSymlinks is exercised.
         terminal = launch == link
-        with Session(ctx, launch, [] if terminal else command, options=["--no-trace"], terminal=terminal,
+        with Session(ctx, launch, [] if terminal else command, terminal=terminal,
                      env=dict(ctx.environment, PWD=str(launch))) as session:
             if terminal:
                 os.write(session.terminal[0], (shlex.join(command) + "\nexit\n").encode())
@@ -1009,14 +1058,14 @@ while [ ! -e continue ]; do sleep 0.1; done
         for name in ("ready", "continue", "written by agent"):
             (directory / name).unlink()
 
-    build_trace_workload(ctx)
+    build_session_workload(ctx)
     run(ctx, [ctx.membrane_cmd, "--no-global-config",
-              "--trace-log=" + str(ctx.workdir / "exit37.gz"), "--", "bash", "-c", "exit 37"],
+              "--", "bash", "-c", "exit 37"],
         timeout=60, expected=37)
     check(ctx, True, "workload exit 37 preserved")
 
-    with trace_session(ctx, "trace-terminal", 45104, terminal=True) as terminal:
-        terminal.wait_for("trace-terminal.first")
+    with held_session(ctx, "terminal", terminal=True) as terminal:
+        terminal.wait_for("ready")
         master, slave = terminal.terminal
         os.write(master, b"membrane-terminal-input\n")
         deadline = time.monotonic() + 10
@@ -1026,16 +1075,17 @@ while [ ! -e continue ]; do sleep 0.1; done
         os.write(master, b"\x03")
         terminal.wait(expected=130)
         check(ctx, termios.tcgetattr(slave) == terminal.terminal_state, "terminal settings restored after Ctrl-C")
-        trace_events(ctx, terminal.directory / "trace.jsonl.gz")
         cleaned(ctx, terminal)
 
 
 def update_snapshot_workspace(ctx, session, changes):
-    # Send Python over stdin so SSH cannot reinterpret paths or multiline code.
-    # Colima's login user owns the shared workspace; native Linux uses the same
-    # user as this runner. No container exec or session cgroup is involved.
-    command = (["colima", "ssh", "--profile", "membrane", "--", "python3", "-"]
-               if sys.platform == "darwin" else [sys.executable, "-"])
+    # A native observer sees the VM's backing files outside the session.
+    command = [sys.executable, "-"]
+    if sys.platform == "darwin":
+        directory = session.directory.resolve()
+        command = ["docker", "run", "--rm", "--runtime=runc", "--network=none", "--cgroupns=host", "-i",
+                   "--mount", f"type=bind,src={directory},dst={directory}",
+                   "--entrypoint=python3", "membrane-handler", "-I", "-"]
     script = f"""import os
 from pathlib import Path
 directory = Path({str(session.directory)!r})
@@ -1051,7 +1101,6 @@ print('PASS trusted Docker-host mutator outside session cgroup: ' + cgroup, flus
 
 
 def group_30(ctx):
-    build_trace_workload(ctx)
     info = json.loads(run(ctx, ["docker", "info", "--format", "{{json .}}"], ).stdout)
     arch = {"aarch64": "arm64", "x86_64": "amd64"}.get(info["Architecture"], info["Architecture"])
     run(ctx, ["go", "build", "-buildvcs=false", "-o", str(ctx.workdir / "policy-dind"),
@@ -1075,12 +1124,12 @@ def group_30(ctx):
     (b_dir / ".membrane.yaml").write_text("sealed: [other]\n")
     shutil.copy2(ctx.workdir / "policy-dind", a_dir / "policy-dind")
     with ExitStack() as stack:
-        a = stack.enter_context(Session(ctx, a_dir, ["sudo", "python3", "policy-workload.py", "hold"], options=["--no-trace"]))
+        a = stack.enter_context(Session(ctx, a_dir, ["sudo", "python3", "policy-workload.py", "hold"]))
         a.wait_for("ready")
-        b = stack.enter_context(Session(ctx, b_dir, ["sudo", "python3", "policy-workload.py", "ordinary"], options=["--trace-log=" + str(b_dir / "trace.jsonl.gz")]))
+        b = stack.enter_context(Session(ctx, b_dir, ["sudo", "python3", "policy-workload.py", "ordinary"]))
         b.wait_for("ready")
-        check_handler(ctx, a, traced=False, policy=True)
-        check_handler(ctx, b, traced=True, policy=True)
+        check_handler(ctx, a, policy=True)
+        check_handler(ctx, b, policy=True)
         agent_a, agent_b = inspect(ctx, "membrane-agent-" + a.id), inspect(ctx, "membrane-agent-" + b.id)
         check(ctx, a.id != b.id and agent_a["HostConfig"]["CgroupParent"] != agent_b["HostConfig"]["CgroupParent"], "concurrent policy sessions have distinct cgroups")
         run(ctx, ["docker", "exec", "membrane-handler-" + a.id, "test", "!", "-d", "/trace"])
@@ -1111,10 +1160,10 @@ for name, readable in [('protected', False), ('readonly', True)]:
         check(ctx, True, "F-005 sudo bind-mount alias and rw remount preserve selectors and additional readonly mount policy")
         run(ctx, ["docker", "exec", "membrane-agent-" + a.id, "sudo", str(a_dir.resolve() / "policy-dind")], timeout=90)
         check(ctx, True, "inner Docker descendant remains subject to policy")
-        b.release(); b.wait(); trace_events(ctx, b_dir / "trace.jsonl.gz"); cleaned(ctx, b)
+        b.release(); b.wait(); cleaned(ctx, b)
         a.release(); a.wait(); cleaned(ctx, a)
 
-    env = trace_docker_env(ctx)
+    env = session_docker_env(ctx)
     # A successful BPF load alone cannot prove the LSM is active. Exercise the
     # real handler without changing the host's boot settings or securityfs.
     inactive = ctx.workdir / "lsms"
@@ -1131,7 +1180,7 @@ for name, readable in [('protected', False), ('readonly', True)]:
         (failed_dir / "protected").write_text("secret\n")
         (failed_dir / ".membrane.yaml").write_text("sealed: [protected]\n")
         failure_env = dict(env, BPF_FAILURE_ARTIFACTS=str(failed_dir), **fault)
-        with Session(ctx, failed_dir, ["touch", "first-instruction"], options=["--no-trace"], env=failure_env) as failed:
+        with Session(ctx, failed_dir, ["touch", "first-instruction"], env=failure_env) as failed:
             output = failed.wait(expected=None)
             check(ctx, failed.process.returncode != 0 and message in output, name + ": LSM setup failure aborts clearly")
             check(ctx, not (failed_dir / "first-instruction").exists(), "failed policy never starts workload")
@@ -1148,7 +1197,7 @@ for name, readable in [('protected', False), ('readonly', True)]:
     (directory / "ordinary").write_text("ordinary\n")
     (directory / "readonly-old").write_text("readonly original\n")
     (directory / ".membrane.yaml").write_text("sealed: [.env, tree/]\nreadonly: [readonly-old]\n")
-    with Session(ctx, directory, ["sudo", "python3", "policy-workload.py", "snapshot"], options=["--no-trace"]) as snapshot:
+    with Session(ctx, directory, ["sudo", "python3", "policy-workload.py", "snapshot"]) as snapshot:
         snapshot.wait_for("ready")
         update_snapshot_workspace(ctx, snapshot, r'''
 (directory / ".env").rename(directory / "renamed-env")
@@ -1165,9 +1214,9 @@ os.replace(directory / "temp", directory / "readonly-old")
 
     directory = ctx.workdir / "late"
     (directory / ".membrane.yaml").write_text("sealed: [.env]\n")
-    with Session(ctx, directory, ["sudo", "python3", "policy-workload.py", "late-only"], options=["--no-trace"]) as late:
+    with Session(ctx, directory, ["sudo", "python3", "policy-workload.py", "late-only"]) as late:
         late.wait_for("ready")
-        check_handler(ctx, late, traced=False)
+        check_handler(ctx, late)
         check(ctx, bool(inspect(ctx, "membrane-agent-" + late.id)["HostConfig"]["CgroupParent"]), "empty snapshot still has a supervised workload cgroup")
         processes = run(ctx, ["docker", "top", "membrane-handler-" + late.id, "-eo", "pid,comm"]).stdout.splitlines()[1:]
         commands = {line.split(maxsplit=1)[1].strip() for line in processes}
@@ -1184,9 +1233,13 @@ def workload_cgroup(ctx, session):
 
 
 def host_root():
-    if sys.platform == "darwin":
-        return ["colima", "ssh", "--profile", "membrane", "--", "sudo", "-n"]
-    return []
+    if sys.platform != "darwin":
+        return []
+    return ["docker", "run", "--rm", "--runtime=runc", "--network=none", "--read-only",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--cgroupns=host", "--pid=host",
+            "--mount", "type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup,readonly",
+            "--mount", "type=bind,src=/sys/fs/bpf,dst=/sys/fs/bpf,readonly",
+            "--entrypoint=/usr/bin/env", "membrane-handler"]
 
 
 def lifecycle_session(ctx, token, *, policy=False, env=None):
@@ -1194,9 +1247,6 @@ def lifecycle_session(ctx, token, *, policy=False, env=None):
     directory.mkdir()
     (directory / "protected").write_text("secret\n")
     (directory / ".membrane.yaml").write_text("sealed: [protected]\n" if policy else "{}\n")
-    # Measure supervisor liveness without repeated opens, which can hit the
-    # unresolved Colima/Sysbox/VirtioFS ownership issue. Ordinary mount writeback
-    # remains covered by groups 37/41; actual heartbeat write failures still fail.
     command = ["python3", "-c", """import json, os, time
 from pathlib import Path
 def identity(stage):
@@ -1228,7 +1278,7 @@ except OSError:
     identity('failure')
     raise
 """]
-    return Session(ctx, directory, command, options=["--no-trace"], env=env)
+    return Session(ctx, directory, command, env=env)
 
 
 def group_31(ctx):
@@ -1241,7 +1291,7 @@ def group_31(ctx):
             with lifecycle_session(ctx, component, policy=(component == "tracer")) as session:
                 session.wait_for("ready")
                 handler = "membrane-handler-" + session.id
-                check_handler(ctx, session, traced=False, policy=(component == "tracer"))
+                check_handler(ctx, session, policy=(component == "tracer"))
                 cgroup = workload_cgroup(ctx, session)
                 # The regular cgroup namespace is read-only; the only writable
                 # cgroup mount is the separate, scoped workload control mount.
@@ -1632,7 +1682,7 @@ while not Path('continue').exists():
 assert file.read_text() == sys.argv[1]
 file.write_text('private workload edit')
 """, revision]
-            with Session(ctx, directory, command, env=env, options=["--no-trace"]) as session:
+            with Session(ctx, directory, command, env=env) as session:
                 session.wait_for("ready")
                 runtime = state / "sessions" / session.id / "runtime"
                 prepared = runtime / "agent-root/home/agent/readonly-fixture/membrane-template-fixture"
@@ -1761,7 +1811,7 @@ p['gate']()
         probe = ['bash', '-c', 'test "$HOME" = /home/agent && exec "$@"', 'mount-check',
                  *command, str(skip).lower()]
         with Session(ctx, workspace, probe, env=env,
-                     options=['--no-trace', '--no-global-config=' + str(skip).lower()]) as session:
+                     options=['--no-global-config=' + str(skip).lower()]) as session:
             session.wait_for('ready')
             agent = inspect(ctx, 'membrane-agent-' + session.id)
             expected = {str(p) for p in (workspace, shared, readonly, empty)}
@@ -1776,8 +1826,13 @@ p['gate']()
                   '37 Docker mount flags honor ro/rw modes')
             handler = inspect(ctx, 'membrane-handler-' + session.id)
             roots = [m for m in handler['Mounts'] if m['Destination'].startswith('/policy-roots/')]
-            check(ctx, {m['Source'] for m in roots} == expected
-                  and all(not m['RW'] for m in roots), 'handler gets only selected roots needed for enrollment')
+            # Desktop reports the native handler's bind sources in VM paths.
+            sources = {m['Source'] for m in roots}
+            if sys.platform == 'darwin':
+                sources = {path.removeprefix('/host_mnt') for path in sources}
+            check(ctx, len(roots) == len(expected) and sources == expected
+                  and all(m['Type'] == 'bind' and not m['RW'] for m in roots),
+                  'handler gets only selected roots needed for enrollment')
             session.release()
             output = session.wait()
             ctx.output.extend(line for line in output.splitlines() if line.startswith('PASS '))
@@ -1879,6 +1934,9 @@ def group_38(ctx):
     for directory in ('readonly/rw', 'sealed/rw', 'rw/ro', 'rw/ro-sibling'):
         (workspace / directory).mkdir(parents=True)
         (workspace / directory / 'file').write_text('fixture\n')
+    # A host read-only bind can survive guest unmount. The same inode
+    # reached through its writable parent must independently deny writes.
+    os.link(workspace / 'rw/ro/file', workspace / 'rw/ro-alias')
     # Unanchored selectors also match outside the primary worktree.
     (repo / 'sealed').write_text('additional sealed file\n')
     (repo / 'readonly/rw').mkdir(parents=True)
@@ -1946,13 +2004,23 @@ if libc.umount2(os.fsencode(child), 0) != 0:
           + '; eBPF after removal not exercised', flush=True)
 else:
     assert not os.statvfs(child).f_flag & os.ST_RDONLY
-    assert os.path.samestat(before, (child / 'file').stat())
+    # Look up the hardlink through the writable parent first. A lookup
+    # through the host's read-only child bind can cache a read-only handle
+    # for both names and mask the EACCES check with EROFS.
     Path('rw/after-unmount').write_text('writable parent\\n')
-    p['access'](child / 'file', False)
-    p['denied']('exposed readonly directory child creation', lambda: (child / 'new').touch())
-    print('PASS readonly child removed; eBPF denies writes through writable parent', flush=True)
+    p['access']('rw/ro-alias', False)
+    # runsc assigns separate device IDs to the child and parent binds.
+    # Check the inode here and the full backing identity from the host.
+    after = (child / 'file').stat()
+    assert before.st_ino == after.st_ino, (before, after)
+    assert os.path.samefile(child / 'file', 'rw/ro-alias')
+    p['access'](child / 'file', False, readonly_mount=True)
+    p['denied']('exposed readonly directory child creation', lambda: (child / 'new').touch(), readonly_mount=True)
+    print('PASS guest bind removed, protected inode denied through writable parent', flush=True)
 ''', str(repo), str(workspace)]
-        with Session(ctx, workspace, command, options=['--no-trace']) as session:
+        protected = workspace / 'rw/ro/file'
+        original = protected.stat()
+        with Session(ctx, workspace, command) as session:
             session.wait_for('ready')
             agent = inspect(ctx, 'membrane-agent-' + session.id)
             expected = {str(workspace): True, str(repo): False}
@@ -1962,9 +2030,14 @@ else:
             check(ctx, len(selected) == len(expected)
                   and all(m['Source'] == m['Destination'] and m['RW'] == expected[m['Source']] for m in selected),
                   f'38 reverse={reverse}: Docker mount flags honor both overlap directions')
+            check(ctx, os.path.samestat(original, protected.stat()) and protected.read_bytes() == b'fixture\n',
+                  '38 protected host file intact before child unmount')
             session.release()
             output = session.wait()
             ctx.output.extend(line for line in output.splitlines() if line.startswith(('PASS ', 'SKIP ')))
+        check(ctx, os.path.samestat(original, protected.stat()) and protected.read_bytes() == b'fixture\n'
+              and original.st_ctime_ns == protected.stat().st_ctime_ns and not (protected.parent / 'new').exists(),
+              '38 protected host file and directory intact after teardown')
         for name in ('ready', 'continue'):
             (workspace / name).unlink()
         check(ctx, (workspace / 'tracked').read_text() == 'edited through ancestor alias\n'
@@ -2049,8 +2122,7 @@ if Path.cwd() != repo:
               and 'using ro' in result.stderr,
               '38 explicit/discovered conflict resolves readonly: ' + directory.name)
     # Metadata-only discovery must keep sources editable without exposing other
-    # checkouts. Actual Git writes and private mmap distinguish rw, mount ro,
-    # and inode policy enforcement; Docker inspection also catches duplicate binds.
+    # checkouts. Check actual Git writes and inspect for duplicate binds.
     metadata = repo / '.git'
     # Reuse the main-checkout launch alias to check canonical discovery too.
     for directory, launch, mode in ((repo, link, 'ro'), (workspace, workspace, 'ro'), (external, external, 'rw')):
@@ -2090,7 +2162,7 @@ else:
 print('PASS git-meta history, source edits and metadata ' + sys.argv[5], flush=True)
 p['gate']()
 ''', str(repo), str(metadata), str(sibling), str(directory), mode]
-        with Session(ctx, launch, command, options=['--no-trace'],
+        with Session(ctx, launch, command,
                      env=dict(ctx.environment, PWD=str(launch))) as session:
             session.wait_for('ready')
             agent = inspect(ctx, 'membrane-agent-' + session.id)
@@ -2139,11 +2211,15 @@ assert result.returncode != 0 and any(message in result.stderr for message in
 
     nonrepo = ctx.workdir.resolve() / 'not a repository'
     nonrepo.mkdir()
-    # Automatic Git mounts must allow startup in an ordinary workspace.
+    # A test HOME under a checkout must not turn this non-repo fixture into
+    # a request to enroll the entire checkout and other tests' live logs.
+    env = dict(ctx.environment, GIT_CEILING_DIRECTORIES=str(nonrepo.parent))
+    check(ctx, run(ctx, ['git', 'rev-parse', '--git-dir'], cwd=nonrepo, env=env,
+                   expected=None).returncode == 128, '38 ordinary workspace has no enclosing Git repository')
     for kinds in (('git-meta',), ('git-root',), ('git-meta', 'git-root')):
         mounts = [{'type': kind, 'mode': 'ro'} for kind in kinds]
         (nonrepo / '.membrane.yaml').write_text(json.dumps({'mounts': mounts}))
-        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo)
+        result = membrane(ctx, ['echo', 'workload-started'], cwd=nonrepo, env=env)
         check(ctx, 'workload-started' in result.stdout, f'38 {", ".join(kinds)} skipped outside a repository')
 
 
@@ -2190,7 +2266,7 @@ print('trust-probe-ok', flush=True)
 
     def choose(answer, command, *, directory=workspace, extra=(), expected=0):
         with Session(ctx, directory, command, terminal=True,
-                     options=['--no-trace', *options, *extra]) as session:
+                     options=[*options, *extra]) as session:
             deadline = time.monotonic() + 90
             while 'Trust this workspace config? [y/n/p] ' not in session.output():
                 if session.process.poll() is not None or time.monotonic() > deadline:
@@ -2204,7 +2280,7 @@ print('trust-probe-ok', flush=True)
             return session.wait(expected=expected)
 
     # A missing config must not even consult an unusable trust store.
-    with Session(ctx, workspace, probe(), terminal=True, options=['--no-trace', *options]) as session:
+    with Session(ctx, workspace, probe(), terminal=True, options=options) as session:
         output = session.wait()
     check(ctx, 'workspace config' not in output and not store.exists(),
           '39 missing config: no prompt or trust-store creation')
@@ -2245,7 +2321,7 @@ print('trust-probe-ok', flush=True)
 
     # A trusted workspace can override DNS, but only global config sets ssl_insecure.
     with Session(ctx, workspace, ['bash', '-c', 'touch ready; while [ ! -f continue ]; do sleep .1; done'],
-                 options=['--no-trace', '--no-global-config=false', *options]) as session:
+                 options=['--no-global-config=false', *options]) as session:
         session.wait_for('ready')
         handler = inspect(ctx, 'membrane-handler-' + session.id)
         rules = json.loads(run(ctx, ['docker', 'exec', 'membrane-handler-' + session.id,
@@ -2333,8 +2409,7 @@ print('trust-probe-ok', flush=True)
 
 def group_40(ctx):
     # Retained diagnostics must stay private and separate from disposable inputs,
-    # including when one of two live sessions finishes or tracing is disabled.
-    build_trace_workload(ctx)
+    # including when one of two live sessions finishes.
     state = Path(ctx.environment["HOME"]) / ".membrane"
     command = ["python3", "-c", """from pathlib import Path
 import time
@@ -2367,57 +2442,38 @@ while not Path('continue').exists():
             inspect(ctx, prefix + "membrane-handler-" + session.id)
             check(ctx, all(m["Source"] not in (str(root), str(root.parent), str(root / "runtime"))
                            for m in agent["Mounts"]), name + ": session directories are not agent mounts")
-            trace = root / "logs" / ("membrane-agent-" + session.id + ".jsonl.gz")
             log = root / "logs" / ("membrane-handler-" + session.id + ".log")
             deadline = time.monotonic() + 10
-            delivered = b""
-            while time.monotonic() < deadline:
-                if trace.exists():
-                    delivered = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(trace.read_bytes())
-                if b'"type":' in delivered and log.exists() and log.stat().st_size:
-                    break
+            while time.monotonic() < deadline and not (log.exists() and log.stat().st_size):
                 time.sleep(.1)
-            check(ctx, b'"type":' in delivered and log.exists() and log.stat().st_size > 0
-                  and session.process.poll() is None, name + ": trace events and diagnostics arrive live")
-            check(ctx, all(p.stat().st_mode & 0o777 == 0o600 and p.stat().st_uid == os.getuid()
-                           for p in (trace, log)), name + ": host owns private output files")
-            active.append((session, root, trace, prefix))
+            check(ctx, log.stat().st_size > 0 and session.process.poll() is None, name + ": diagnostics arrive live")
+            check(ctx, log.stat().st_mode & 0o777 == 0o600 and log.stat().st_uid == os.getuid(),
+                  name + ": host owns private output file")
+            active.append((session, root, log.with_suffix(".log.gz"), prefix))
 
-        first, first_root, first_trace, _ = active[0]
+        first, first_root, first_log, _ = active[0]
         second, second_root, _, _ = active[1]
         check(ctx, first.id != second.id, "concurrent sessions have distinct identities")
         first.release()
         first.wait()
-        trace_events(ctx, first_trace)
-        retained = first_trace.read_bytes()
+        retained = first_log.read_bytes()
         check(ctx, not (first_root / "runtime").exists() and (second_root / "runtime").is_dir()
               and second.process.poll() is None, "cleanup removes only the completed session's runtime")
         second.release()
         second.wait()
-        check(ctx, first_trace.read_bytes() == retained, "later cleanup preserves earlier output")
-        for session, root, trace, prefix in active:
+        check(ctx, first_log.read_bytes() == retained, "later cleanup preserves earlier output")
+        for session, root, path, prefix in active:
             cleaned(ctx, session, prefix)
             check(ctx, not (root / "runtime").exists(), "completed runtime removed")
-            path = root / "logs" / ("membrane-handler-" + session.id + ".log.gz")
             with gzip.open(path, "rt") as stream:
-                check(ctx, bool(stream.read()), "handler diagnostics retain their gzip text format")
+                log = stream.read()
+            # A local TCP readiness probe could fail SO_ORIGINAL_DST just
+            # after startup and leave this run green despite the race.
+            check(ctx, "Handler ready." in log and "Transparent mode failure" not in log,
+                  "compressed handler log confirms clean transparent proxy startup")
             check(ctx, path.stat().st_mode & 0o777 == 0o600, "compressed diagnostics remain private")
+            check(ctx, not list((root / "logs").glob("*.jsonl.gz")), "no session syscall trace")
 
-    for name, options in (("no-trace", ["--no-trace"]),
-                          ("explicit-trace", ["--trace-log=chosen.jsonl.gz"])):
-        directory = ctx.workdir / name
-        directory.mkdir()
-        with Session(ctx, directory, ["true"], options=options) as session:
-            session.wait()
-            root = state / "sessions" / session.id
-            check(ctx, list((root / "logs").glob("*.log.gz"))
-                  and not list((root / "logs").glob("*.jsonl.gz"))
-                  and not (root / "runtime").exists(), name + ": diagnostics retained without a default trace")
-            if name == "explicit-trace":
-                trace_events(ctx, directory / "chosen.jsonl.gz")
-            else:
-                check(ctx, not (directory / "chosen.jsonl.gz").exists(), "no trace output when disabled")
-            cleaned(ctx, session)
     check(ctx, not (state / "tmp").exists() and not (state / "trace").exists()
           and all(p.name.startswith("build-") for p in (state / "logs").glob("*")),
           "only installation build logs may use the shared log directory")
@@ -2448,7 +2504,7 @@ def group_41(ctx):
     # helpers, and the other names are unused aliases of absolute invocations.
     # Replacements must be copied successfully and run only as workload code.
     custom_tools = ('/usr/bin/mkdir', '/usr/bin/dirname', '/usr/sbin/python3',
-                    '/usr/bin/capsh', '/usr/bin/gosu', '/usr/sbin/crun')
+                    '/usr/bin/capsh', '/usr/bin/gosu')
     for name in custom_tools:
         tool = template / name.lstrip('/')
         tool.parent.mkdir(parents=True, exist_ok=True)
@@ -2527,10 +2583,12 @@ assert (home / 'shared/marker').read_text() == 'host shared'
 for file, expected in ((home / 'mounted-file', 'host file'),
                        (home / 'shared/readonly/marker', 'host readonly')):
     assert file.read_text() == expected
+    assert os.statvfs(file).f_flag & os.ST_RDONLY
     try:
         file.write_text('must fail')
     except OSError as error:
-        assert error.errno == errno.EROFS, error
+        # The guest can reject by ownership before the mount check.
+        assert error.errno in (errno.EROFS, errno.EACCES), error
     else:
         raise AssertionError('readonly mount accepted a write')
 (home / ('shared/' + name)).write_text(name)
@@ -2549,7 +2607,7 @@ Path(name + '-completed').touch()
         sessions = []
         for name in ('a', 'b'):
             session = stack.enter_context(Session(ctx, workspace, [*command, name, 'first', ' '.join(custom_tools)],
-                                                  name=name, options=['--no-trace']))
+                                                  name=name))
             session.wait_for(name + '-ready')
             agent = inspect(ctx, 'membrane-agent-' + session.id)
             check(ctx, not agent['HostConfig']['AutoRemove']
@@ -2561,28 +2619,34 @@ Path(name + '-completed').touch()
             check(ctx, 'Built membrane-agent' not in session.output(), name + ': no forced image rebuild')
             sessions.append(session)
 
-        # Adopting a free workspace UID grants owner-only writes. Exercise both
-        # private and shared directories without changing any real host owners.
-        ca = next(m['Name'] for m in agent['Mounts'] if m['Destination'] == '/membrane-ca')
-        # GID 20 already belongs to dialout. Reuse it without duplicating the
-        # group or losing the caller's group access. A bound skel file must
-        # stay untouched even when both account IDs change.
+        # Use an independent session for every identity. A running runsc
+        # sandbox has consumed the interfaces in its namespace holder.
+        # Override only the test identity and create a competing workspace
+        # owner before initialization, without touching host permissions.
+        wrapper = ctx.workdir / 'identity-bin'
+        wrapper.mkdir()
+        (wrapper / 'docker').write_text(f'''#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if args[0] == "create":
+    args = ["MEMBRANE_AGENT_ID=23457:" + os.environ["TEST_GID"]
+            if a.startswith("MEMBRANE_AGENT_ID=") else a for a in args]
+os.execv({shutil.which('docker')!r}, ["docker"] + args)
+''')
+        (wrapper / 'docker').chmod(0o755)
+        env = isolated_home(ctx, ctx.workdir / 'identity-home')
+        env['PATH'] = str(wrapper) + os.pathsep + env['PATH']
         for uid, gid in ((65534, 23457), (23456, 23457), (0, 20)):
-            result = run(ctx, ['docker', 'run', '--rm', '--network=none',
-                              '--mount', f'type=volume,src={ca},dst=/membrane-ca,readonly',
-                              '--mount', f'type=bind,src={host_file},dst=/home/agent/.bashrc,readonly',
-                              '-e', 'MEMBRANE_GATEWAY=127.0.0.1', '-e', f'MEMBRANE_AGENT_ID=23457:{gid}',
-                              '--entrypoint=/bin/bash', 'membrane-agent', '-ec', '''
-mkdir /identity-workspace /shared
-chown "$1:$1" /identity-workspace /shared
-chmod 755 /identity-workspace
-chmod 777 /shared
-cd /identity-workspace
-shift
-exec /usr/local/bin/entrypoint.sh "$@"
-''', 'identity-check', str(uid), 'python3', '-c', '''import grp, os, pwd, subprocess, sys
+            identity = ctx.workdir / f'identity-{uid}'
+            identity.mkdir()
+            (identity / '.membrane.yaml').write_text(json.dumps({'args': [
+                '--mount', f'type=bind,src={host_file},dst=/home/agent/.bashrc,readonly',
+                '--tmpfs', f'/identity-workspace:uid={uid},gid={uid},mode=0755',
+                '--tmpfs', '/shared:mode=0777', '--workdir', '/identity-workspace']}))
+            result = membrane(ctx, ['python3', '-c', '''import grp, os, pwd, subprocess, sys
 from pathlib import Path
 gid = int(sys.argv[1])
+assert Path.cwd() == Path('/identity-workspace') and Path('.').stat().st_uid == int(sys.argv[2])
 assert os.getuid() == 23457 and os.getgid() == gid
 assert [u.pw_name for u in pwd.getpwall() if u.pw_uid == os.getuid()] == ['agent']
 assert [g.gr_name for g in grp.getgrall() if g.gr_gid == gid] == ['dialout' if gid == 20 else 'agent']
@@ -2594,7 +2658,7 @@ assert Path.home() == Path('/home/agent')
 Path.home().joinpath('ordinary-write').write_text('private')
 assert subprocess.check_output(['sudo', '-n', 'id', '-u'], text=True).strip() == '0'
 print('identity-and-sudo-ok')
-''', str(gid)])
+''', str(gid), str(uid)], cwd=identity, env=dict(env, TEST_GID=str(gid)))
             check(ctx, 'identity-and-sudo-ok' in result.stdout,
                   f'workspace UID {uid}: unique agent identity, writable home and passwordless sudo')
         (source / 'seed').write_text('later')
@@ -2605,7 +2669,7 @@ print('identity-and-sudo-ok')
                   name + ': private changes isolated; workspace and shared writes live')
             cleaned(ctx, session)
     with Session(ctx, workspace, [*command, 'later', 'later', ' '.join(custom_tools)],
-                 name='later', options=['--no-trace']) as session:
+                 name='later') as session:
         session.wait_for('later-ready')
         session.release('later-continue')
         session.wait()
@@ -2627,14 +2691,15 @@ print('identity-and-sudo-ok')
     # Negative controls retain the actual executables used by CA setup, private
     # ownership adjustment, capability dropping, user switching and nested Docker.
     for name in ('bin/membrane-copy-sentinel', 'etc/passwd', 'usr/bin/cp',
-                 'usr/sbin/usermod', 'usr/sbin/groupmod', 'usr/sbin/capsh', 'usr/sbin/gosu', 'usr/bin/crun', 'etc/ld.so.preload'):
+                 'usr/sbin/usermod', 'usr/sbin/groupmod', 'usr/sbin/capsh', 'usr/sbin/gosu',
+                 'usr/bin/runc', 'usr/sbin/iptables-legacy', 'etc/ld.so.preload'):
         bad = template / name
         bad.parent.mkdir(parents=True, exist_ok=True)
         bad.write_text('must not install')
         directory = ctx.workdir / ('failed-copy-' + bad.name)
         directory.mkdir()
         try:
-            with Session(ctx, directory, ['touch', 'workload-started'], options=['--no-trace']) as session:
+            with Session(ctx, directory, ['touch', 'workload-started']) as session:
                 output = session.wait(expected=1)
                 check(ctx, 'prepare agent filesystem' in output and not (directory / 'workload-started').exists(),
                       name + ': failed copy never starts workload')
@@ -2654,7 +2719,7 @@ print('identity-and-sudo-ok')
         directory = ctx.workdir / ('failed-mount-' + Path(destination).name)
         directory.mkdir()
         (directory / '.membrane.yaml').write_text(json.dumps({'args': ['--tmpfs', destination]}))
-        with Session(ctx, directory, ['touch', 'workload-started'], options=['--no-trace']) as session:
+        with Session(ctx, directory, ['touch', 'workload-started']) as session:
             output = session.wait(expected=1)
             check(ctx, destination in output and protected in output and 'reserved Membrane startup path' in output
                   and not (directory / 'workload-started').exists(), 'startup mount collision: ' + destination)
@@ -2692,7 +2757,7 @@ exec "$REAL_DOCKER" "$@"
     (state / 'config.yaml').write_text('persist: [/home/agent/.codex/, /opt/report]\n')
     workspace = ctx.workdir / 'workspace'
     workspace.mkdir()
-    with Session(ctx, workspace, ['cat', '/home/agent/ephemeral'], options=['--no-trace'], name='private', env=env) as session:
+    with Session(ctx, workspace, ['cat', '/home/agent/ephemeral'], name='private', env=env) as session:
         check(ctx, 'reset' in session.wait() and not (state / 'sessions' / session.id / 'artifacts').exists(),
               'no global config keeps template initialization without implicit persistence')
     (workspace / '.membrane.yaml').write_text(json.dumps({
@@ -2724,10 +2789,30 @@ for p, code in [(state/'AGENTS.md',errno.EROFS),(Path('protected'),errno.EPERM)]
         raise AssertionError(p)
 assert Path('/parent/child/marker').read_text() == Path('/live/marker').read_text() == 'host'
 assert Path('/opt/report').read_text() == 'initial' and Path('/opt/new').read_bytes() == b''
+# Desktop synthesizes guest ownership. Test actual access and check
+# ownership independently on the host for every persistent file below.
+assert os.getuid() != 0
 for p in [state,seed,Path('/opt/report'),Path('/opt/new'),Path('/opt/results')]:
-    assert (p.stat().st_uid,p.stat().st_gid) == (os.getuid(),os.getgid()), (p,p.stat(),os.getuid(),os.getgid())
+    owner = (p.stat().st_uid,p.stat().st_gid)
+    assert owner == (os.getuid(),os.getgid()) or (sys.argv[2]=='darwin' and owner==(0,0)), (p,owner)
+    assert os.access(p,os.R_OK|os.W_OK,effective_ids=True), p
+import subprocess
+assert Path.home() == Path('/home/agent')
+assert subprocess.check_output(['codex','features','list'],env=dict(os.environ,CODEX_HOME=str(state)))
+(state/'private').mkdir(mode=0o700)
+(state/'private/draft').write_text(name)
+os.replace(state/'private/draft',state/'private/state')
+assert (state/'private/state').read_text()==name
+(state/'discard').touch()
+(state/'discard').unlink()
 for p in [seed,state/'live',Path('/opt/report'),Path('/opt/new'),Path('/opt/results/nested/out')]:
     p.write_text(name)
+# Stop session two mid-update, with a flushed draft still open. An
+# interrupted atomic save must preserve the last committed version.
+if name == 'two':
+    draft = (state/'private/draft').open('w')
+    draft.write('partial')
+    draft.flush()
 Path(name+'-ready').touch()
 while not Path(name+'-exit').exists():
     time.sleep(.05)
@@ -2736,8 +2821,8 @@ assert seed.read_text() == name
     with ExitStack() as stack:
         sessions = {}
         for name in ('one', 'two', 'later'):
-            session = Session(ctx, workspace, [*command, name], name=name, env=env,
-                              options=['--no-global-config=false'] if name == 'one' else ['--no-global-config=false','--no-trace'])
+            session = Session(ctx, workspace, [*command, name, sys.platform], name=name, env=env,
+                              options=['--no-global-config=false'])
             stack.enter_context(session)
             session.wait_for(name + '-ready')
             root = state / 'sessions' / session.id
@@ -2745,11 +2830,11 @@ assert seed.read_text() == name
             sessions[name] = (session, artifacts)
             agent = inspect(ctx, 'membrane-agent-' + session.id)
             mounts = {m['Destination']: m for m in agent['Mounts']}
-            check(ctx, agent['HostConfig']['Runtime'] == 'sysbox-runc'
+            check(ctx, agent['HostConfig']['Runtime'] == 'membrane-runsc'
                   and mounts['/home/agent/.codex']['RW'] and not mounts['/home/agent/.codex/AGENTS.md']['RW']
                   and '/opt/results/nested' not in mounts and '/home/agent/.codex/empty' not in mounts,
-                  name + ': Sysbox, consolidated binds and read-only Codex guidance')
-            check_handler(ctx, session, traced=name == 'one', policy=True)
+                  name + ': gVisor, consolidated binds and read-only Codex guidance')
+            check_handler(ctx, session, policy=True)
             check(ctx, root.stat().st_mode & 0o777 == artifacts.stat().st_mode & 0o777 == 0o700
                   and (artifacts / 'home/agent/.codex').stat().st_mode & 0o777 == 0o700
                   and (artifacts / 'home/agent/.codex/seed').stat().st_mode & 0o777 == 0o600
@@ -2760,7 +2845,7 @@ assert seed.read_text() == name
                   and not (explicit / 'subdir').exists() and 'skipping persist /parent' in session.output()
                   and 'skipping persist /live/subdir' in session.output(),
                   name + ': unused paths created, explicit parent/child mounts win')
-            for path in ['home/agent/.codex/live', 'home/agent/.codex/seed', 'opt/report', 'opt/new', 'opt/results/nested/out']:
+            for path in ['home/agent/.codex/private/state', 'home/agent/.codex/live', 'home/agent/.codex/seed', 'opt/report', 'opt/new', 'opt/results/nested/out']:
                 f = artifacts / path
                 check(ctx, f.read_text() == name and (f.stat().st_uid, f.stat().st_gid) == (os.getuid(), os.getgid()), name + ': live host write ' + path)
             if name == 'one':
@@ -2774,12 +2859,15 @@ assert seed.read_text() == name
             session.release(('one' if name == 'two' else name) + '-exit')
             session.wait()
             cleaned(ctx, session)
-    trace_events(ctx, next((sessions['one'][1].parent / 'logs').glob('*.jsonl.gz')))
     for name, (_, artifacts) in sessions.items():
-        check(ctx, (artifacts / 'home/agent/.codex/seed').read_text() == name
+        check(ctx, (artifacts / 'home/agent/.codex/private/state').read_text() == name
+              and (artifacts / 'home/agent/.codex/seed').read_text() == name
               and (artifacts / 'opt/new').read_text() == name
               and not (artifacts / 'home/agent/.cache').exists() and not (artifacts / 'home/agent/ephemeral').exists()
               and not (artifacts.parent / 'runtime').exists(), name + ': only selected state survives')
+        draft = artifacts / 'home/agent/.codex/private/draft'
+        check(ctx, draft.read_text() == 'partial' if name == 'two' else not draft.exists(),
+              name + ': interrupted draft stays private and separate from committed state')
     check(ctx, seed.read_text() == 'seed' and (template / 'opt/report').read_text() == 'initial'
           and not (codex / 'live').exists() and not (wrapper / 'exported').exists(), 'template intact and no export')
 
@@ -2971,7 +3059,9 @@ with socket.create_server(("0.0.0.0", 19081)) as listener:
             # connection from the same service port must still hit the deny.
             listener.close()
             host, port = Path("unrelated").read_text().split()
-            for dest in ((os.environ["MEMBRANE_GATEWAY"], 8080), (host, int(port)), ("1.1.1.1", 443)):
+            other = Path("other-ip").read_text()
+            for dest in ((os.environ["MEMBRANE_GATEWAY"], 8080), (host, int(port)),
+                         (other, 19080), ("1.1.1.1", 443)):
                 for source in (0, 19081):
                     with socket.socket() as probe:
                         probe.settimeout(1)
@@ -2991,7 +3081,7 @@ with socket.create_server(("0.0.0.0", 19081)) as listener:
     while not Path("continue").exists():
         time.sleep(.1)
 ''']
-    options = ["--no-trace", "--no-global-config=false", f"-p={raw}:19081"]
+    options = ["--no-global-config=false", f"-p={raw}:19081"]
     with socket.create_server((address, 0)) as unrelated, Session(ctx, a, command, options=options) as first:
         (a / "unrelated").write_text(f"{address} {unrelated.getsockname()[1]}")
         first.wait_for("started")
@@ -3002,14 +3092,29 @@ with socket.create_server(("0.0.0.0", 19081)) as listener:
         check(ctx, True, "46 listeners precede application startup")
 
         with Session(ctx, b, ["touch", "ran"], name="conflict",
-                     options=["--no-trace", f"--publish={second}:19080", f"-p={raw}:19081"]) as conflict:
+                     options=[f"--publish={second}:19080", f"-p={raw}:19081"]) as conflict:
             output = conflict.wait(expected=1)
             check(ctx, "publish" in output and not (b / "ran").exists(), "46 conflict prevents workload start")
             cleaned(ctx, conflict)
 
-        with Session(ctx, b, command, options=["--no-trace", f"--publish=127.0.0.1:{second}:19080"]) as other:
+        with Session(ctx, b, command, options=[f"--publish=127.0.0.1:{second}:19080"]) as other:
             other.release("serve")
             other.wait_for("ready")
+            # A working host relay must not make a sibling agent's service
+            # reachable directly, even from a published source port.
+            # Identical addresses are private to each namespace. Prove
+            # each agent reaches only its own live server at that address.
+            for session, expected in ((first, "first"), (other, "second")):
+                agent = inspect(ctx, "membrane-agent-" + session.id)
+                holder = inspect(ctx, "membrane-link-" + session.id)
+                check(ctx, holder["HostConfig"]["NetworkMode"] == "none" and
+                      agent["HostConfig"]["NetworkMode"] == "container:" + holder["Id"],
+                      "46 independent networkless namespace holder")
+                result = run(ctx, ["docker", "exec", "membrane-agent-" + session.id, "curl",
+                                   "--noproxy", "*", "-fsS", "http://198.18.0.2:19080/"])
+                check(ctx, result.stdout == expected, "46 reused address reaches only this session")
+            networks = inspect(ctx, "membrane-handler-" + other.id)["NetworkSettings"]["Networks"]
+            (a / "other-ip").write_text(networks["membrane-external-" + other.id]["IPAddress"])
             targets = [("127.0.0.1", local, b"first"), ("127.0.0.1", second, b"second")]
             targets.append((address, public, b"first"))
             with socket.socket() as probe:
@@ -3030,7 +3135,7 @@ with socket.create_server(("0.0.0.0", 19081)) as listener:
                 check(ctx, stream.read() == b"after EOF", "46 client half-close preserves the service response")
 
             with socket.create_connection(("127.0.0.1", raw), timeout=15) as client, client.makefile("rb") as stream:
-                check(ctx, stream.read(4) == b"done", "46 new TCP to handler, host and internet denied even from a published source port")
+                check(ctx, stream.read(4) == b"done", "46 new TCP to handler, host, other session and internet denied even from a published source port")
                 check(ctx, stream.read(1) == b"", "46 service half-close reaches client")
                 client.sendall(b"tail")
                 client.shutdown(socket.SHUT_WR)
@@ -3067,10 +3172,64 @@ with socket.create_server(("0.0.0.0", 19081)) as listener:
             check(ctx, probe.connect_ex(("127.0.0.1", port)) != 0, f"46 listener {port} removed")
 
 
+# A successful daemon start misses failures in guest runc, the builder, or
+# bridge routing. Use an isolated daemon and a single small registry image.
+def group_47(ctx):
+    config(ctx, """allow:
+  - registry-1.docker.io
+  - auth.docker.io
+  - production.cloudflare.docker.com
+  - production.cloudfront.docker.com
+  - docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com
+""")
+    command = r"""set -eu
+docker info --format 'storage={{.Driver}} runtime={{.DefaultRuntime}}'
+docker pull busybox:1.37
+mkdir /tmp/build
+cd /tmp/build
+printf 'FROM busybox:1.37\nRUN echo built >/marker\n' >Dockerfile
+# A successful legacy fallback would leave nested BuildKit untested.
+docker buildx version
+time DOCKER_BUILDKIT=1 docker build --progress=plain -t local-test .
+docker volume create data
+docker run -d --name server --network bridge -v data:/data local-test sh -ec '
+    cp /marker /data/index.html
+    echo ready
+    exec httpd -f -p 8080 -h /data'
+for i in {1..50}; do
+    docker logs server | grep -qx ready && break
+    sleep .1
+done
+docker logs server | grep -qx ready
+test "$(docker exec server cat /data/index.html)" = built
+ip=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' server)
+test -n "$ip"
+test "$(docker run --rm --network bridge local-test wget -qO- "http://$ip:8080/")" = built
+docker stop -t 2 server
+test "$(docker run --rm --network none -v data:/data local-test cat /data/index.html)" = built
+docker run --rm --network host local-test test -e /etc/hostname
+docker system df
+"""
+    with Session(ctx, ctx.workdir, ["bash", "-ec", command]) as session:
+        output = session.wait(timeout=180)
+        check(ctx, "runtime=runc" in output, "nested runc, pull, build, bridge, volume and lifecycle")
+        ctx.output.append(output)
+        cleaned(ctx, session)
+
+
 @dataclass(frozen=True)
 class TestGroup:
     description: str
     run: Callable[[Context], None]
+
+
+def group_48(ctx):
+    # A peer outside the handler detects forbidden one-way delivery
+    # even when a guest only observes a timeout waiting for the reply.
+    env = dict(os.environ, TMPDIR=str(ctx.workdir))
+    result = run(ctx, ["go", "test", "-tags=gvisor", "-count=1", "-run=^TestSandboxIsolation$",
+                       "-v", "./pkg/membrane"], cwd=REPO_ROOT, env=env, timeout=300)
+    check(ctx, "--- PASS: TestSandboxIsolation" in result.stdout, "48 outer and nested host policy and external witness")
 
 
 GROUPS = {
@@ -3098,11 +3257,11 @@ GROUPS = {
     22: TestGroup("HTTPS rules on nonstandard ports", group_22),
     23: TestGroup("wildcard subdomains and apex exclusion", group_23),
     24: TestGroup("all-host wildcard and port restrictions", group_24),
-    25: TestGroup("eBPF tracing and session isolation", group_25),
+    25: TestGroup("policy readiness and session isolation", group_25),
     26: TestGroup("readonly filesystem paths", group_26),
     27: TestGroup("filesystem policy precedence", group_27),
-    28: TestGroup("tracing modes and failure handling", group_28),
-    29: TestGroup("workspace paths, traced workload lifecycle and terminal I/O", group_29),
+    28: TestGroup("runtime readiness failure and cleanup", group_28),
+    29: TestGroup("workspace paths, workload lifecycle and terminal I/O", group_29),
     30: TestGroup("filesystem LSM isolation, lifecycle and startup snapshot", group_30),
     31: TestGroup("security supervisor fail-stop, cgroup isolation and signals", group_31),
     32: TestGroup("HTTP deny precedence, methods, paths and ports", group_32),
@@ -3119,6 +3278,8 @@ GROUPS = {
     44: TestGroup("absolute-form HTTP/1 rejection and explanatory HTTP responses", group_44),
     45: TestGroup("strict HTTP path globs, GitHub smart HTTP and redirects", group_45),
     46: TestGroup("host TCP publication, conflicts, sessions and teardown", group_46),
+    47: TestGroup("nested Docker pull, build, bridge and volume lifecycle", group_47),
+    48: TestGroup("guest root, privileged children and external delivery", group_48),
 }
 
 
@@ -3188,7 +3349,7 @@ def main():
 
     environment = dict(os.environ)
     if sys.platform == "darwin":
-        environment.setdefault("DOCKER_CONTEXT", "colima-membrane")
+        environment.setdefault("DOCKER_CONTEXT", "desktop-linux")
     membrane_cmd = environment.get("MEMBRANE_CMD", str(REPO_ROOT / "membrane"))
     # Resolve explicit relative paths before workers change their subprocess cwd.
     if os.sep in membrane_cmd:
@@ -3196,7 +3357,7 @@ def main():
     if not args.no_warmup:
         print("=== Warmup ===", flush=True)
         try:
-            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"), "--no-trace",
+            result = run(None, [str(REPO_ROOT / "scripts/run-dev.sh"),
                                 "--no-global-config", "--", "echo", "ok"],
                          cwd=REPO_ROOT, env=environment, timeout=1800)
         except TestFailure as error:
@@ -3204,7 +3365,7 @@ def main():
             return 1
         print(result.stdout + result.stderr, end="", flush=True)
 
-    # Home is shared by Colima, whereas macOS /private/tmp need not be.
+    # Home is shared by Docker Desktop, whereas macOS /private/tmp need not be.
     artifacts = Path.home() / ".membrane/tmp"
     artifacts.mkdir(parents=True, exist_ok=True)
     jobs = args.jobs if args.jobs is not None else min(len(selected), os.cpu_count() or 4)

@@ -4,10 +4,10 @@ set -euo pipefail
 REPO_ROOT=$(git rev-parse --show-toplevel)
 MEMBRANE_SRC="${HOME}/.membrane/src"
 
-# On macOS, membrane uses a dedicated Colima profile. Matches the behavior
+# On macOS, membrane uses the existing Docker Desktop context. Matches the behavior
 # in pkg/membrane/membrane.go.
 if [ "$(uname)" = "Darwin" ]; then
-    export DOCKER_CONTEXT=colima-membrane
+    export DOCKER_CONTEXT=desktop-linux
 fi
 
 echo "Linking ~/.membrane/src -> ${REPO_ROOT}"

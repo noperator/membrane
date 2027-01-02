@@ -12,13 +12,6 @@ RUN ARCH=$(dpkg --print-architecture) && \
     wget -q "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" && \
     tar -C /usr/local -xzf "go${GO_VERSION}.linux-${ARCH}.tar.gz"
 
-# ---- Parallel stage: crun ----
-FROM base AS crun-stage
-RUN CRUN_VER=1.22 && \
-    ARCH=$(dpkg --print-architecture) && \
-    curl -L -o /crun "https://github.com/containers/crun/releases/download/${CRUN_VER}/crun-${CRUN_VER}-linux-${ARCH}" && \
-    chmod +x /crun
-
 # ---- Parallel stage: Node + npm globals ----
 # Node is installed here and a fresh `npm install -g` runs for the agent
 # packages. This stage needs build-essential and python3 so native npm
@@ -35,7 +28,7 @@ RUN npm install -g \
     @moonshot-ai/kimi-code@2.1.1
 
 # ---- Parallel stage: download .debs only, do not install them ----
-# Runs concurrent with go-stage, crun-stage, node-stage.
+# Runs concurrent with go-stage and node-stage.
 # Package list MUST MATCH the final stage's apt-get install exactly —
 # drift causes silent re-download, not failure, but defeats the optimization.
 FROM base AS apt-cache-stage
@@ -43,7 +36,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends --download-only \
         build-essential \
         python3 python3-venv python3-dev python3-pip \
-        docker.io \
+        docker.io docker-buildx iptables \
         iproute2 dnsutils libcap2-bin ncat \
         git gh sudo zsh vim less \
         jq ripgrep tree unzip zip rsync cmake gosu sqlite3 pipx
@@ -62,7 +55,7 @@ COPY --from=apt-cache-stage /var/lib/apt/lists /var/lib/apt/lists
 RUN apt-get install -y --no-install-recommends \
         build-essential \
         python3 python3-venv python3-dev python3-pip \
-        docker.io \
+        docker.io docker-buildx iptables \
         iproute2 dnsutils libcap2-bin ncat \
         git gh sudo zsh vim less \
         jq ripgrep tree unzip zip rsync cmake gosu sqlite3 pipx \
@@ -82,7 +75,6 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/bin/npm && \
     ln -s ../lib/node_modules/@openai/codex/bin/codex.js /usr/bin/codex
 
 COPY --from=go-stage /usr/local/go /usr/local/go
-COPY --from=crun-stage /crun /usr/bin/crun
 
 ENV PATH="/usr/local/go/bin:${PATH}"
 
