@@ -2049,8 +2049,7 @@ if Path.cwd() != repo:
               and 'using ro' in result.stderr,
               '38 explicit/discovered conflict resolves readonly: ' + directory.name)
     # Metadata-only discovery must keep sources editable without exposing other
-    # checkouts. Actual Git writes and private mmap distinguish rw, mount ro,
-    # and inode policy enforcement; Docker inspection also catches duplicate binds.
+    # checkouts. Check actual Git writes and inspect for duplicate binds.
     metadata = repo / '.git'
     # Reuse the main-checkout launch alias to check canonical discovery too.
     for directory, launch, mode in ((repo, link, 'ro'), (workspace, workspace, 'ro'), (external, external, 'rw')):

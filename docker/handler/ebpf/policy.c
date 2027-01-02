@@ -4,10 +4,11 @@
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
-#include <bpf/bpf_core_read.h>
 
 #define EACCES 13
+#define MAP_TYPE 0x0f
 #define MAP_PRIVATE 2
+#define VM_MAYSHARE 0x00000080
 #define READONLY 1
 #define SEALED 2
 #define MAY_WRITE 2
@@ -77,16 +78,9 @@ int BPF_PROG(policy_mmap_file, struct file *file, unsigned long reqprot,
     if (ret || !in_session() || !file)
         return ret;
     __u32 mode = inode_mode(file->f_inode);
-    if (mode == SEALED)
+    // Private writes (including ELF data segments) only change a copy.
+    if (mode == SEALED || (mode && (prot & PROT_WRITE) && (flags & MAP_TYPE) != MAP_PRIVATE))
         return -EACCES;
-    if (mode && (prot & PROT_WRITE)) {
-        // ELF exec loads private writable data segments. They cannot mutate
-        // the file; ordinary writable mmap calls remain forbidden.
-        struct task_struct *task = bpf_get_current_task_btf();
-        if ((flags & 0x0f) == MAP_PRIVATE && BPF_CORE_READ_BITFIELD_PROBED(task, in_execve))
-            return 0;
-        return -EACCES;
-    }
     return 0;
 }
 
@@ -99,7 +93,10 @@ int BPF_PROG(policy_file_mprotect, struct vm_area_struct *vma,
     if (!file)
         return 0;
     __u32 mode = inode_mode(file->f_inode);
-    return mode == SEALED || (mode && (prot & PROT_WRITE)) ? -EACCES : 0;
+    // Linux clears VM_SHARED for an O_RDONLY shared map but keeps VM_MAYSHARE.
+    if (mode == SEALED || (mode && (prot & PROT_WRITE) && (vma->vm_flags & VM_MAYSHARE)))
+        return -EACCES;
+    return 0;
 }
 
 SEC("lsm/bprm_check_security")

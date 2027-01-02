@@ -26,10 +26,14 @@ def denied(label, operation, *, readonly_mount=False):
         raise RuntimeError(label + ": unexpectedly allowed")
 
 
-def mapped(path, writable=False):
-    with open(path, "rb") as f:
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY if writable else mmap.ACCESS_READ) as view:
-            return view[:1]
+def private_copy(f):
+    # A writable private page must diverge without dirtying the enrolled inode.
+    original = os.pread(f.fileno(), 1, 0)[0]
+    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY) as view:
+        view[0] = original ^ 0xff
+        check(view[0] != original, f"{f.name}: private write")
+    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as fresh:
+        check(fresh[0] == original, f"{f.name}: fresh read-only mmap")
 
 
 def access(path, sealed, *, readonly_mount=False):
@@ -37,15 +41,21 @@ def access(path, sealed, *, readonly_mount=False):
     check(path.stat().st_size > 0, str(path) + ": stat")
     if sealed:
         denied(str(path) + ": read", path.read_bytes)
-        denied(str(path) + ": mmap", lambda: mapped(path))
+        def map_sealed(mode):
+            with path.open("rb") as f:
+                return mmap.mmap(f.fileno(), 0, access=mode)
+        denied(str(path) + ": read mmap", lambda: map_sealed(mmap.ACCESS_READ))
+        denied(str(path) + ": private mmap", lambda: map_sealed(mmap.ACCESS_COPY))
     else:
         check(bool(path.read_bytes()), str(path) + ": read")
-        check(bool(mapped(path)), str(path) + ": read-only mmap")
+        denied(str(path) + ": read-write open", lambda: path.open("r+b"), readonly_mount=readonly_mount)
+        with path.open("rb") as f:
+            private_copy(f)
+            denied(str(path) + ": shared writable mmap",
+                   lambda: mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE))
     denied(str(path) + ": write", lambda: path.write_bytes(b"bad"), readonly_mount=readonly_mount)
     denied(str(path) + ": append", lambda: open(path, "ab"), readonly_mount=readonly_mount)
     denied(str(path) + ": truncate", lambda: os.truncate(path, 0), readonly_mount=readonly_mount)
-    # ACCESS_COPY is private: Docker readonly alone does not deny this mapping.
-    denied(str(path) + ": writable mmap", lambda: mapped(path, True))
 
 
 def gate(name="continue"):
@@ -119,20 +129,31 @@ def semantics(sealed):
     else:
         subprocess.run(["./protected-exec", "policy-exec", "45900"], check=True)
         check(True, "readonly ELF executable")
-        # A new mprotect must not upgrade an existing read-only mapping.
+        # The same readable FD can upgrade a private copy but never a shared page.
         libc = ctypes.CDLL(None, use_errno=True)
         libc.mmap.restype = ctypes.c_void_p
         libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
         libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         with open(protected, "rb") as f:
-            address = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_PRIVATE, f.fileno(), 0)
-            check(address != ctypes.c_void_p(-1).value, "readonly mmap for mprotect")
-            try:
-                check(libc.mprotect(address, 4096, mmap.PROT_READ | mmap.PROT_WRITE) == -1
-                      and ctypes.get_errno() == errno.EACCES, "mprotect write upgrade denied")
-            finally:
-                libc.munmap(address, 4096)
+            original = f.read(1)[0]
+            for flags in (mmap.MAP_PRIVATE, mmap.MAP_SHARED):
+                address = libc.mmap(None, 1, mmap.PROT_READ, flags, f.fileno(), 0)
+                check(address != ctypes.c_void_p(-1).value, "readonly mmap for mprotect")
+                try:
+                    byte = ctypes.c_ubyte.from_address(address)
+                    check(byte.value == original, "initial mapping readable")
+                    result = libc.mprotect(address, 1, mmap.PROT_READ | mmap.PROT_WRITE)
+                    if flags == mmap.MAP_SHARED:
+                        check(result == -1 and ctypes.get_errno() == errno.EACCES, "shared upgrade denied")
+                    else:
+                        check(result == 0, "private upgrade allowed")
+                        byte.value ^= 0xff
+                        check(byte.value != original, "upgraded private write")
+                finally:
+                    check(libc.munmap(address, 1) == 0, "unmap upgraded mapping")
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as fresh:
+                    check(fresh[0] == original, "fresh mapping retains original data")
     Path("/tmp/workspace-copy").mkdir(exist_ok=True)
     subprocess.run(["mount", "--bind", ".", "/tmp/workspace-copy"], check=True)
     try:
@@ -140,6 +161,10 @@ def semantics(sealed):
     finally:
         subprocess.run(["umount", "/tmp/workspace-copy"], check=True)
     check(Path("ordinary").read_text() == "ordinary\n", "ordinary read")
+    with open("ordinary", "r+b") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE) as shared:
+        shared[0] = ord("O")
+        shared.flush()
+    check(Path("ordinary").read_bytes() == b"Ordinary\n", "ordinary shared write")
     Path("ordinary").write_text("agent write\n")
     gate()
     check(Path("host-new").read_text() == "host\n", "host can create ordinary objects")
@@ -180,7 +205,9 @@ def snapshot():
         check(Path("moved/.env").read_text() == "ordinary\n", "ordinary inode renamed onto matching path stays normal")
         ordinary.write(b"agent"); ordinary.flush()
         check(old.read() == b"readonly original\n", "FD still references enrolled old inode")
-        denied("old readonly FD cannot acquire writable mapping", lambda: mmap.mmap(old.fileno(), 0, access=mmap.ACCESS_COPY))
+        private_copy(old)
+        denied("old readonly FD cannot acquire writable shared mapping",
+               lambda: mmap.mmap(old.fileno(), 0, access=mmap.ACCESS_WRITE))
         check(Path("readonly-old").read_text() == "replacement\n", "readonly pathname replacement is normal")
         Path("readonly-old").write_text("writable replacement\n")
         check(Path("tree/new").read_text() == "new\n", "host-created child is not enrolled")
